@@ -35,7 +35,7 @@ Press `L` on any track to fuzzy-search `.flac` one-shots and audition hits live 
 
 ## Getting Started
 
-Requires macOS (Apple Silicon), [Blood](https://blood-lang.org/) `0.0.20`, and Clang 16+.
+Requires macOS (Apple Silicon), [Blood](https://blood-lang.org/) `0.0.24`, and Clang 16+.
 
 ```fish
 git clone https://github.com/tombell/takt.git
