@@ -1,3 +1,7 @@
+<p align="center">
+    <img src="docs/takt.png" alt="takt" width="600">
+</p>
+
 # takt
 
 A polyrhythmic TUI drum machine and beat sequencer written in [Blood](https://blood-lang.org/), with a pure-Blood 8-voice drum synthesizer, macOS CoreAudio (`AudioToolbox`) live output, TOML project persistence, and lossless FLAC bounce.
