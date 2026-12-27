@@ -1,0 +1,911 @@
+namespace takt
+
+/// UI messages routed by `pkg/tui` clicks, buttons, and audio-thread wake ticks.
+@derive(Copy, Eq, Show)
+pub enum UiMsg {
+    AudioTick,
+    TogglePlay,
+    SelectBank { bank: u8 },
+    TogglePage,
+    SelectTrack { track: u8 },
+    ToggleMute { track: u8 },
+    ToggleSolo { track: u8 },
+    ClickStep { track: u8, step: u8 },
+    SelectParam { param: ParamFocus },
+    ToggleHelp,
+    CloseHelp,
+}
+
+/// Complete pure TUI state (zero linear handles so it stays `Storable` for `tui.run` and `TestApp`).
+pub struct AppState {
+    pub project: Project
+    pub cursor_track: u64 = 0
+    pub cursor_step: u64 = 0
+    pub page: u8 = 0
+    pub param_focus: ParamFocus = ParamFocus.StepPitch
+    pub playing: bool = false
+    pub display_step: u64 = 0
+    pub peak_l: u16 = 0
+    pub peak_r: u16 = 0
+    pub scope: ScopeSnapshot = ScopeSnapshot {}
+    pub audio_status: u64 = 0
+    pub show_help: bool = false
+    pub file_path: str = "takt.toml"
+    pub status_msg: str = "Ready · Space to play, x to toggle step, ? for help"
+    pub dirty_save: bool = false
+    pub pending_cmds: Vec<AudioCmd> = []
+    pub pending_save: bool = false
+    pub pending_bounce: bool = false
+}
+
+pub fn AppState.new(move project: Project, file_path: str) -> AppState {
+    AppState {
+        project,
+        file_path: file_path.clone(),
+    }
+}
+
+pub fn AppState.active_bank_idx(s: AppState) -> u64 {
+    if s.project.active_bank.to_u64() < NUM_BANKS { s.project.active_bank.to_u64() } else { 0u64 }
+}
+
+pub fn AppState.active_pattern(s: AppState) -> view Pattern from { s } {
+    s.project.banks[s.active_bank_idx()]
+}
+
+priv fn AppState.notify_pattern_changed(mut s: AppState) {
+    let bi = s.active_bank_idx()
+    s.dirty_save = true
+    s.pending_cmds.push(AudioCmd.SetPattern { pattern: s.project.banks[bi].clone() })
+}
+
+priv fn AppState.sync_page_to_cursor(mut s: AppState) {
+    s.page = if s.cursor_step >= PAGE_STEPS { 1u8 } else { 0u8 }
+}
+
+/// Handles a routed widget message or audio tick.
+pub fn handle_ui_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
+    match msg {
+        .AudioTick => tui.Action.Redraw,
+        .TogglePlay => {
+            s.playing = !s.playing
+            s.pending_cmds.push(AudioCmd.SetPlaying { playing: s.playing })
+            s.status_msg = if s.playing { "Playing" } else { "Stopped" }
+            tui.Action.Redraw
+        },
+        .SelectBank { bank } => {
+            if bank.to_u64() < NUM_BANKS {
+                s.project.active_bank = bank
+                let bi = s.active_bank_idx()
+                let bpm = s.project.banks[bi].bpm
+                s.pending_cmds.push(AudioCmd.SetPattern { pattern: s.project.banks[bi].clone() })
+                let bn = bank_name(bank)
+                s.status_msg = "Bank $bn · ${bpm} BPM"
+            }
+            tui.Action.Redraw
+        },
+        .TogglePage => {
+            s.page = if s.page == 0 { 1u8 } else { 0u8 }
+            let base = s.page.to_u64() * PAGE_STEPS
+            s.cursor_step = base + (s.cursor_step % PAGE_STEPS)
+            s.status_msg = if s.page == 0 { "Viewing steps 01–16" } else { "Viewing steps 17–32" }
+            tui.Action.Redraw
+        },
+        .SelectTrack { track } => {
+            let ti = track.to_u64()
+            if ti < NUM_TRACKS {
+                s.cursor_track = ti
+                s.pending_cmds.push(AudioCmd.PreviewTrack { track })
+                let nm = s.project.banks[s.active_bank_idx()].tracks[ti].kind.label()
+                s.status_msg = "Audition $nm"
+            }
+            tui.Action.Redraw
+        },
+        .ToggleMute { track } => {
+            let ti = track.to_u64()
+            if ti < NUM_TRACKS {
+                let bi = s.active_bank_idx()
+                let next_m = !s.project.banks[bi].tracks[ti].muted
+                s.project.banks[bi].tracks[ti].muted = next_m
+                let nm = s.project.banks[bi].tracks[ti].kind.short_name()
+                s.notify_pattern_changed()
+                s.status_msg = if next_m { "Muted $nm" } else { "Unmuted $nm" }
+            }
+            tui.Action.Redraw
+        },
+        .ToggleSolo { track } => {
+            let ti = track.to_u64()
+            if ti < NUM_TRACKS {
+                let bi = s.active_bank_idx()
+                let next_s = !s.project.banks[bi].tracks[ti].solo
+                s.project.banks[bi].tracks[ti].solo = next_s
+                let nm = s.project.banks[bi].tracks[ti].kind.short_name()
+                s.notify_pattern_changed()
+                s.status_msg = if next_s { "Solo $nm" } else { "Unsolo $nm" }
+            }
+            tui.Action.Redraw
+        },
+        .ClickStep { track, step } => {
+            let ti = track.to_u64()
+            let si = step.to_u64()
+            if ti < NUM_TRACKS && si < MAX_STEPS {
+                s.cursor_track = ti
+                s.cursor_step = si
+                s.sync_page_to_cursor()
+                let bi = s.active_bank_idx()
+                // Extend track length automatically if clicking past current length.
+                if si >= s.project.banks[bi].tracks[ti].length.to_u64() {
+                    s.project.banks[bi].tracks[ti].length = (si + 1).to_u8()
+                }
+                let cur = s.project.banks[bi].tracks[ti].steps[si]
+                s.project.banks[bi].tracks[ti].steps[si] = Step { active: !cur.active, ..cur }
+                let nm = s.project.banks[bi].tracks[ti].kind.short_name()
+                s.notify_pattern_changed()
+                s.status_msg = "$nm step ${si + 1} ${if !cur.active { "on" } else { "off" }}"
+            }
+            tui.Action.Redraw
+        },
+        .SelectParam { param } => {
+            s.param_focus = param
+            s.status_msg = "Param: ${param.label()} (+/- to adjust)"
+            tui.Action.Redraw
+        },
+        .ToggleHelp => {
+            s.show_help = !s.show_help
+            tui.Action.Redraw
+        },
+        .CloseHelp => {
+            s.show_help = false
+            tui.Action.Redraw
+        },
+    }
+}
+
+/// Handles raw terminal keyboard events for fast hardware-like sequencing.
+pub fn handle_key_event(mut s: AppState, ev: terminal.Event) -> tui.Action {
+    if ev is terminal.Event.Resize { .. } {
+        return tui.Action.Redraw
+    }
+    let terminal.Event.Key { code, mods, kind, .. } = ev else {
+        return tui.Action.None
+    }
+    if kind == terminal.KEY_RELEASE {
+        return tui.Action.None
+    }
+
+    // Ctrl-C quits cleanly.
+    if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C' || code == 3) {
+        return tui.Action.Quit
+    }
+
+    // Help overlay intercepts Esc / ? / q.
+    if s.show_help {
+        if code == terminal.KEY_ESCAPE || code == '?' || code == 'q' {
+            s.show_help = false
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+
+    if code == 'q' {
+        return tui.Action.Quit
+    }
+    if code == '?' {
+        s.show_help = true
+        return tui.Action.Redraw
+    }
+
+    // Transport
+    if code == ' ' {
+        return handle_ui_msg(mut s, UiMsg.TogglePlay)
+    }
+
+    // Cursor navigation (vim + arrows)
+    if code == terminal.KEY_UP || code == 'k' {
+        s.cursor_track = if s.cursor_track == 0 { NUM_TRACKS - 1 } else { s.cursor_track - 1 }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DOWN || code == 'j' {
+        s.cursor_track = (s.cursor_track + 1) % NUM_TRACKS
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_LEFT || code == 'h' {
+        let len = s.active_pattern().tracks[s.cursor_track].length.to_u64()
+        let max_s = if len > PAGE_STEPS { MAX_STEPS } else { PAGE_STEPS }
+        s.cursor_step = if s.cursor_step == 0 { max_s - 1 } else { s.cursor_step - 1 }
+        s.sync_page_to_cursor()
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_RIGHT || code == 'l' {
+        let len = s.active_pattern().tracks[s.cursor_track].length.to_u64()
+        let max_s = if len > PAGE_STEPS { MAX_STEPS } else { PAGE_STEPS }
+        s.cursor_step = (s.cursor_step + 1) % max_s
+        s.sync_page_to_cursor()
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_TAB {
+        return handle_ui_msg(mut s, UiMsg.TogglePage)
+    }
+
+    // Step toggle & velocity
+    if code == 'x' || code == terminal.KEY_ENTER {
+        return handle_ui_msg(mut s, UiMsg.ClickStep { track: s.cursor_track.to_u8(), step: s.cursor_step.to_u8() })
+    }
+    if code == 'v' {
+        let bi = s.active_bank_idx()
+        let cur = s.project.banks[bi].tracks[s.cursor_track].steps[s.cursor_step]
+        let next = cur.cycle_velocity()
+        s.project.banks[bi].tracks[s.cursor_track].steps[s.cursor_step] = next
+        s.notify_pattern_changed()
+        s.status_msg = "Step ${s.cursor_step + 1} velocity ${next.velocity}"
+        return tui.Action.Redraw
+    }
+    if code == 'p' {
+        s.pending_cmds.push(AudioCmd.PreviewTrack { track: s.cursor_track.to_u8() })
+        let nm = s.project.banks[s.active_bank_idx()].tracks[s.cursor_track].kind.label()
+        s.status_msg = "Audition $nm"
+        return tui.Action.Redraw
+    }
+
+    // Quick mute 1..8, current mute/solo
+    if code >= '1' && code <= '8' {
+        let ti = (code - '1').to_u8()
+        return handle_ui_msg(mut s, UiMsg.ToggleMute { track: ti })
+    }
+    if code == 'm' {
+        return handle_ui_msg(mut s, UiMsg.ToggleMute { track: s.cursor_track.to_u8() })
+    }
+    if code == 's' {
+        return handle_ui_msg(mut s, UiMsg.ToggleSolo { track: s.cursor_track.to_u8() })
+    }
+
+    // Pattern banks A / B / C / D
+    if code == 'A' || code == 'a' { return handle_ui_msg(mut s, UiMsg.SelectBank { bank: 0 }) }
+    if code == 'B' { return handle_ui_msg(mut s, UiMsg.SelectBank { bank: 1 }) }
+    if code == 'C' { return handle_ui_msg(mut s, UiMsg.SelectBank { bank: 2 }) }
+    if code == 'D' || code == 'd' { return handle_ui_msg(mut s, UiMsg.SelectBank { bank: 3 }) }
+
+    // BPM ([ / ] by 1, { / } by 5)
+    if code == '[' || code == '{' {
+        let delta: i64 = if code == '{' { -5 } else { -1 }
+        let bi = s.active_bank_idx()
+        let nbpm = clamp_i64(s.project.banks[bi].bpm.to_i64() + delta, MIN_BPM.to_i64(), MAX_BPM.to_i64()).to_u16()
+        s.project.banks[bi].bpm = nbpm
+        s.notify_pattern_changed()
+        s.status_msg = "Tempo $nbpm BPM"
+        return tui.Action.Redraw
+    }
+    if code == ']' || code == '}' {
+        let delta: i64 = if code == '}' { 5 } else { 1 }
+        let bi = s.active_bank_idx()
+        let nbpm = clamp_i64(s.project.banks[bi].bpm.to_i64() + delta, MIN_BPM.to_i64(), MAX_BPM.to_i64()).to_u16()
+        s.project.banks[bi].bpm = nbpm
+        s.notify_pattern_changed()
+        s.status_msg = "Tempo $nbpm BPM"
+        return tui.Action.Redraw
+    }
+
+    // Swing (, / .)
+    if code == ',' {
+        let bi = s.active_bank_idx()
+        let nswg = clamp_i64(s.project.banks[bi].swing.to_i64() - 2, MIN_SWING.to_i64(), MAX_SWING.to_i64()).to_u8()
+        s.project.banks[bi].swing = nswg
+        s.notify_pattern_changed()
+        s.status_msg = "Swing $nswg%"
+        return tui.Action.Redraw
+    }
+    if code == '.' {
+        let bi = s.active_bank_idx()
+        let nswg = clamp_i64(s.project.banks[bi].swing.to_i64() + 2, MIN_SWING.to_i64(), MAX_SWING.to_i64()).to_u8()
+        s.project.banks[bi].swing = nswg
+        s.notify_pattern_changed()
+        s.status_msg = "Swing $nswg%"
+        return tui.Action.Redraw
+    }
+
+    // Polyrhythmic track length (< / >)
+    if code == '<' {
+        let bi = s.active_bank_idx()
+        let nlen = clamp_i64(s.project.banks[bi].tracks[s.cursor_track].length.to_i64() - 1, 1, MAX_STEPS.to_i64()).to_u8()
+        s.project.banks[bi].tracks[s.cursor_track].length = nlen
+        let nm = s.project.banks[bi].tracks[s.cursor_track].kind.short_name()
+        s.notify_pattern_changed()
+        s.status_msg = "$nm length $nlen steps"
+        return tui.Action.Redraw
+    }
+    if code == '>' {
+        let bi = s.active_bank_idx()
+        let nlen = clamp_i64(s.project.banks[bi].tracks[s.cursor_track].length.to_i64() + 1, 1, MAX_STEPS.to_i64()).to_u8()
+        s.project.banks[bi].tracks[s.cursor_track].length = nlen
+        let nm = s.project.banks[bi].tracks[s.cursor_track].kind.short_name()
+        s.notify_pattern_changed()
+        s.status_msg = "$nm length $nlen steps"
+        return tui.Action.Redraw
+    }
+
+    // Parameter focus & adjust
+    if code == 'f' {
+        s.param_focus = s.param_focus.next()
+        s.status_msg = "Param: ${s.param_focus.label()} (+/- to adjust)"
+        return tui.Action.Redraw
+    }
+    if code == 'F' {
+        s.param_focus = s.param_focus.prev()
+        s.status_msg = "Param: ${s.param_focus.label()} (+/- to adjust)"
+        return tui.Action.Redraw
+    }
+    if code == '+' || code == '=' {
+        let bi = s.active_bank_idx()
+        adjust_param(mut s.project.banks[bi], s.cursor_track, s.cursor_step, s.param_focus, 1)
+        s.notify_pattern_changed()
+        s.status_msg = "${s.param_focus.label()} +"
+        return tui.Action.Redraw
+    }
+    if code == '-' || code == '_' {
+        let bi = s.active_bank_idx()
+        adjust_param(mut s.project.banks[bi], s.cursor_track, s.cursor_step, s.param_focus, -1)
+        s.notify_pattern_changed()
+        s.status_msg = "${s.param_focus.label()} -"
+        return tui.Action.Redraw
+    }
+
+    // Direct ratchet cycle & clear p-locks
+    if code == 'r' {
+        let bi = s.active_bank_idx()
+        let cur = s.project.banks[bi].tracks[s.cursor_track].steps[s.cursor_step]
+        let nr: u8 = if cur.ratchet >= 4 { 1 } else { cur.ratchet + 1 }
+        s.project.banks[bi].tracks[s.cursor_track].steps[s.cursor_step] = Step { active: true, ratchet: nr, ..cur }
+        s.notify_pattern_changed()
+        s.status_msg = "Step ${s.cursor_step + 1} ratchet ${nr}x"
+        return tui.Action.Redraw
+    }
+    if code == '0' || code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE {
+        let bi = s.active_bank_idx()
+        let cur = s.project.banks[bi].tracks[s.cursor_track].steps[s.cursor_step]
+        s.project.banks[bi].tracks[s.cursor_track].steps[s.cursor_step] = cur.clear_plocks()
+        s.notify_pattern_changed()
+        s.status_msg = "Cleared p-locks on step ${s.cursor_step + 1}"
+        return tui.Action.Redraw
+    }
+
+    // Euclidean generator & rotation
+    if code == 'e' {
+        let bi = s.active_bank_idx()
+        cycle_euclidean(mut s.project.banks[bi].tracks[s.cursor_track])
+        let pulses = s.project.banks[bi].tracks[s.cursor_track].euclid_pulses
+        let len = s.project.banks[bi].tracks[s.cursor_track].length
+        let nm = s.project.banks[bi].tracks[s.cursor_track].kind.short_name()
+        s.notify_pattern_changed()
+        s.status_msg = if pulses == 0 {
+            "Cleared Euclidean on $nm"
+        } else {
+            "Euclidean E($pulses, $len) on $nm"
+        }
+        return tui.Action.Redraw
+    }
+    if code == 'E' {
+        let bi = s.active_bank_idx()
+        let pulses = s.project.banks[bi].tracks[s.cursor_track].euclid_pulses
+        let len = s.project.banks[bi].tracks[s.cursor_track].length
+        if pulses > 0 {
+            let nrot = (s.project.banks[bi].tracks[s.cursor_track].euclid_rot + 1) % clamp_u8(len, 1, 32)
+            apply_euclidean(mut s.project.banks[bi].tracks[s.cursor_track], pulses, nrot)
+            let nm = s.project.banks[bi].tracks[s.cursor_track].kind.short_name()
+            s.notify_pattern_changed()
+            s.status_msg = "Rotated $nm Euclidean +$nrot"
+        } else {
+            s.status_msg = "Press e first to apply Euclidean rhythm"
+        }
+        return tui.Action.Redraw
+    }
+
+    // Clear track / reset clock
+    if code == 'c' {
+        let bi = s.active_bank_idx()
+        s.project.banks[bi].tracks[s.cursor_track].clear_steps()
+        let nm = s.project.banks[bi].tracks[s.cursor_track].kind.short_name()
+        s.notify_pattern_changed()
+        s.status_msg = "Cleared track $nm"
+        return tui.Action.Redraw
+    }
+    if code == 'R' {
+        s.pending_cmds.push(AudioCmd.ResetClock)
+        s.display_step = 0
+        s.status_msg = "Clock reset to bar 1"
+        return tui.Action.Redraw
+    }
+
+    // Save TOML / Bounce FLAC
+    if code == 'w' {
+        s.pending_save = true
+        return tui.Action.Redraw
+    }
+    if code == 'b' {
+        s.pending_bounce = true
+        return tui.Action.Redraw
+    }
+
+    tui.Action.None
+}
+
+// ============================================================================
+// Matte Hardware Palette (Charcoal chassis + Amber / Vermilion / Cyan LEDs)
+// ============================================================================
+
+priv fn c_bg() -> tui.Color { tui.Color.hex(0x131519) }
+priv fn c_row_alt() -> tui.Color { tui.Color.hex(0x171A20) }
+priv fn c_row_sel() -> tui.Color { tui.Color.hex(0x1E222B) }
+priv fn c_raised() -> tui.Color { tui.Color.hex(0x1B1E26) }
+priv fn c_sunken() -> tui.Color { tui.Color.hex(0x0E1014) }
+priv fn c_pad() -> tui.Color { tui.Color.hex(0x1E212A) }
+priv fn c_pad_beat() -> tui.Color { tui.Color.hex(0x232732) }
+priv fn c_pad_cursor() -> tui.Color { tui.Color.hex(0x2E3545) }
+priv fn c_border() -> tui.Color { tui.Color.hex(0x2D323E) }
+priv fn c_ink() -> tui.Color { tui.Color.hex(0xEAE7DF) }
+priv fn c_muted() -> tui.Color { tui.Color.hex(0x7E8594) }
+priv fn c_dim() -> tui.Color { tui.Color.hex(0x474E5D) }
+priv fn c_amber() -> tui.Color { tui.Color.hex(0xF59E0B) }
+priv fn c_ochre() -> tui.Color { tui.Color.hex(0xB47B2B) }
+priv fn c_red() -> tui.Color { tui.Color.hex(0xEF4444) }
+priv fn c_cyan() -> tui.Color { tui.Color.hex(0x38BDF8) }
+priv fn c_green() -> tui.Color { tui.Color.hex(0x34D399) }
+priv fn c_dark_ink() -> tui.Color { tui.Color.hex(0x111317) }
+
+priv fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn pad3_u(n: u64) -> str {
+    if n < 10 { "  $n" } else if n < 100 { " $n" } else { "$n" }
+}
+
+priv fn fmt_signed(n: i64) -> str {
+    if n > 0 { "+$n" } else if n == 0 { " 0" } else { "$n" }
+}
+
+priv fn fmt_pan(pan: i8) -> str {
+    if pan == 0 {
+        " C"
+    } else if pan < 0 {
+        "L${0 - pan.to_i64()}"
+    } else {
+        "R${pan.to_i64()}"
+    }
+}
+
+priv fn scope_bar_str(snap: ScopeSnapshot, width: u64) -> str {
+    let w = if width > SCOPE_SAMPLES { SCOPE_SAMPLES } else { width }
+    let out = std.text.with_capacity(w * 3)
+    for i in 0..w {
+        let idx = (snap.pos + i) % SCOPE_SAMPLES
+        let a = std.f64.abs(snap.samples[idx].to_f64())
+        let level = std.f64.clamp(a * 9.0, 0.0, 7.0).to_u64()
+        let glyph = match level {
+            0 => "▁",
+            1 => "▂",
+            2 => "▃",
+            3 => "▄",
+            4 => "▅",
+            5 => "▆",
+            6 => "▇",
+            _ => "█",
+        }
+        out.push(glyph)
+    }
+    out
+}
+
+/// Renders the full hardware-inspired TUI beat sequencer frame.
+pub fn draw_app(s: AppState, mut v: tui.View<UiMsg>) {
+    let pat = s.active_pattern()
+    let page_base = s.page.to_u64() * PAGE_STEPS
+    let bar_num = (s.display_step / 16) + 1
+    let step_in_bar = (s.display_step % 16) + 1
+
+    v.col_keyed("root", width: .Fill, height: .Fill, background: c_bg()) { v =>
+        // 1. Top Transport Bar
+        v.row_keyed("transport", width: .Fill, height: .fixed(1), gap: 1, background: c_raised(), padding: .x(1), align: .Center) { v =>
+            v.text("TAKT", foreground: c_amber(), bold: true)
+
+            let play_bg = if s.playing { c_amber() } else { c_pad_beat() }
+            let play_fg = if s.playing { c_dark_ink() } else { c_ink() }
+            let play_lbl = if s.playing { " ▶ PLAY " } else { " ■ STOP " }
+            v.box_keyed("play_btn", width: .fixed(8), height: .fixed(1), background: play_bg) { v =>
+                v.text(play_lbl, foreground: play_fg, bold: true)
+            }
+            v.on_click(UiMsg.TogglePlay)
+
+            v.rich { v =>
+                v.span("${pat.bpm}", tui.Style { foreground: c_ink(), bold: true })
+                v.span(" BPM  ", tui.Style { foreground: c_muted() })
+                v.span("SWG ", tui.Style { foreground: c_muted() })
+                v.span("${pat.swing}%", tui.Style { foreground: c_ink(), bold: true })
+            }
+
+            // Clickable pattern bank selector A B C D
+            v.row(gap: 0) { v =>
+                for b in 0..NUM_BANKS {
+                    let active_b = s.project.active_bank.to_u64() == b
+                    let bg = if active_b { c_amber() } else { c_pad() }
+                    let fg = if active_b { c_dark_ink() } else { c_muted() }
+                    let bn = bank_name(b.to_u8())
+                    v.box_keyed("bank_$b", width: .fixed(3), height: .fixed(1), background: bg) { v =>
+                        v.text(" $bn ", foreground: fg, bold: active_b)
+                    }
+                    v.on_click(UiMsg.SelectBank { bank: b.to_u8() })
+                }
+            }
+
+            // Page 1 / Page 2 toggle (1..16 vs 17..32)
+            let p_lbl = if s.page == 0 { " P1 " } else { " P2 " }
+            let p_bg = if s.page == 1 { c_cyan() } else { c_pad() }
+            let p_fg = if s.page == 1 { c_dark_ink() } else { c_muted() }
+            v.box_keyed("page_btn", width: .fixed(4), height: .fixed(1), background: p_bg) { v =>
+                v.text(p_lbl, foreground: p_fg, bold: s.page == 1)
+            }
+            v.on_click(UiMsg.TogglePage)
+
+            v.spacer(.Fill, .fixed(1))
+
+            v.rich { v =>
+                v.span("BAR ${pad2(bar_num)} ", tui.Style { foreground: c_muted() })
+                v.span("${pad2(step_in_bar)}/16", tui.Style { foreground: if s.playing { c_amber() } else { c_ink() }, bold: true })
+            }
+
+            let (aud_lbl, aud_fg) = if s.audio_status == 1 {
+                ("LIVE", c_green())
+            } else if s.audio_status == 2 {
+                ("SIM", c_ochre())
+            } else {
+                ("AUDIO", c_muted())
+            }
+            v.text(aud_lbl, foreground: aud_fg, bold: true)
+        }
+
+        v.divider(foreground: c_border(), border: .Single)
+
+        // 2. Step Sequencer Grid Header
+        v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+            v.text("TRK   M S LN ", foreground: c_muted(), width: .fixed(13))
+            for g in 0..4u64 {
+                if g > 0 { v.spacer(.fixed(1), .fixed(1)) }
+                for k in 0..4u64 {
+                    let si = page_base + g * 4 + k
+                    let is_beat_head = (si % 4) == 0
+                    let is_play_col = s.playing && (s.display_step % 16) == (si % 16) && (si / 16 == (s.display_step / 16) % 2 || s.page == 0)
+                    let hdr_fg = if is_play_col {
+                        c_amber()
+                    } else if is_beat_head {
+                        c_ink()
+                    } else {
+                        c_dim()
+                    }
+                    let num_txt = if is_play_col { "▾${pad2(si + 1)}" } else { " ${pad2(si + 1)}" }
+                    v.text(num_txt, foreground: hdr_fg, width: .fixed(3), bold: is_play_col || is_beat_head)
+                }
+            }
+        }
+
+        // 3. Eight Drum / Synth Track Rows
+        for ti in 0..NUM_TRACKS {
+            let is_sel_row = ti == s.cursor_track
+            let audible = pat.track_audible(ti)
+            let row_bg = if is_sel_row {
+                c_row_sel()
+            } else if (ti & 1) == 1 {
+                c_row_alt()
+            } else {
+                c_bg()
+            }
+            let tr_play_step = pat.tracks[ti].active_step_for(s.display_step)
+
+            v.row_keyed("trk_$ti", width: .Fill, height: .fixed(1), background: row_bg, padding: .x(1)) { v =>
+                // Track number + short name (clickable: selects + auditions)
+                let lbl_fg = if !audible {
+                    c_dim()
+                } else if is_sel_row {
+                    c_amber()
+                } else {
+                    c_ink()
+                }
+                let marker = if is_sel_row { "▸" } else { " " }
+                v.box_keyed("sel", width: .fixed(6), height: .fixed(1), background: row_bg) { v =>
+                    v.text("$marker${ti + 1} ${pat.tracks[ti].kind.short_name()} ", foreground: lbl_fg, bold: is_sel_row)
+                }
+                v.on_click(UiMsg.SelectTrack { track: ti.to_u8() })
+
+                // Mute button
+                v.box_keyed("mute", width: .fixed(2), height: .fixed(1), background: row_bg) { v =>
+                    v.text(
+                        if pat.tracks[ti].muted { "M " } else { "· " },
+                        foreground: if pat.tracks[ti].muted { c_red() } else { c_dim() },
+                        bold: pat.tracks[ti].muted,
+                    )
+                }
+                v.on_click(UiMsg.ToggleMute { track: ti.to_u8() })
+
+                // Solo button
+                v.box_keyed("solo", width: .fixed(2), height: .fixed(1), background: row_bg) { v =>
+                    v.text(
+                        if pat.tracks[ti].solo { "S " } else { "· " },
+                        foreground: if pat.tracks[ti].solo { c_amber() } else { c_dim() },
+                        bold: pat.tracks[ti].solo,
+                    )
+                }
+                v.on_click(UiMsg.ToggleSolo { track: ti.to_u8() })
+
+                // Per-track polyrhythmic length
+                let tr_len = pat.tracks[ti].length
+                let len_fg = if tr_len != 16 { c_cyan() } else { c_muted() }
+                v.text("${pad2(tr_len.to_u64())} ", foreground: len_fg, width: .fixed(3), bold: tr_len != 16)
+
+                // 16 step pads on current page (4 groups of 4)
+                for g in 0..4u64 {
+                    if g > 0 { v.spacer(.fixed(1), .fixed(1)) }
+                    for k in 0..4u64 {
+                        let si = page_base + g * 4 + k
+                        let in_len = si < tr_len.to_u64()
+                        let st = pat.tracks[ti].steps[si]
+                        let is_cursor = is_sel_row && si == s.cursor_step
+                        let is_play = s.playing && in_len && si == tr_play_step
+
+                        let (pad_bg, pad_fg, glyph, is_bold) = step_cell_visual(
+                            st, in_len, is_cursor, is_play, audible, (g & 1) == 0,
+                        )
+                        v.box_keyed("p_$si", width: .fixed(3), height: .fixed(1), background: pad_bg) { v =>
+                            v.text(glyph, foreground: pad_fg, width: .fixed(3), bold: is_bold)
+                        }
+                        v.on_click(UiMsg.ClickStep { track: ti.to_u8(), step: si.to_u8() })
+                    }
+                }
+            }
+        }
+
+        v.divider(foreground: c_border(), border: .Single)
+
+        // 4. Master Output Meters + Compact Oscilloscope Strip (2 rows)
+        v.col(width: .Fill, padding: .x(1)) { v =>
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text("OUT L", foreground: c_muted(), width: .fixed(5))
+                v.progress(
+                    permille: s.peak_l,
+                    foreground: if s.peak_l > 860 { c_red() } else { c_amber() },
+                    track_color: c_sunken(),
+                    width: .Fill,
+                )
+                v.text("R", foreground: c_muted(), width: .fixed(1))
+                v.progress(
+                    permille: s.peak_r,
+                    foreground: if s.peak_r > 860 { c_red() } else { c_amber() },
+                    track_color: c_sunken(),
+                    width: .Fill,
+                )
+            }
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text("SCOPE", foreground: c_muted(), width: .fixed(5))
+                v.text(scope_bar_str(s.scope, 64), foreground: if s.playing { c_cyan() } else { c_dim() }, width: .Fill)
+            }
+        }
+
+        v.divider(foreground: c_border(), border: .Single)
+
+        // 5. Bottom Dual Inspector (Track Sound | Selected Step P-Locks) — Fixed dimensions, zero layout shift
+        let sel_st = pat.tracks[s.cursor_track].steps[s.cursor_step]
+        let sel_kind = pat.tracks[s.cursor_track].kind
+        let sel_len = pat.tracks[s.cursor_track].length
+        let sel_euclid = pat.tracks[s.cursor_track].euclid_pulses
+        let sel_vol = pat.tracks[s.cursor_track].volume
+        let sel_pan = pat.tracks[s.cursor_track].pan
+        let sel_tune = pat.tracks[s.cursor_track].tune
+        let sel_dec = pat.tracks[s.cursor_track].decay
+        let sel_ton = pat.tracks[s.cursor_track].tone
+        v.row(width: .Fill, height: .fixed(4), padding: .x(1), gap: 2) { v =>
+            // Left: Track sound controls
+            v.col(width: .Fill, height: .fixed(4)) { v =>
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    v.text("TRACK ${s.cursor_track + 1} · ${sel_kind.label()}", foreground: c_amber(), bold: true)
+                    v.spacer(.Fill, .fixed(1))
+                    let eu = if sel_euclid > 0 { "E($sel_euclid/$sel_len)" } else { "LEN ${pad2(sel_len.to_u64())}" }
+                    v.text(eu, foreground: if sel_len != 16 || sel_euclid > 0 { c_cyan() } else { c_muted() })
+                }
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    draw_param_chip(mut v, "p_vol", "VOL", pad3_u(sel_vol.to_u64()), s.param_focus is .TrackVol, .TrackVol)
+                    draw_param_chip(mut v, "p_pan", "PAN", fmt_pan(sel_pan), s.param_focus is .TrackPan, .TrackPan)
+                    draw_param_chip(mut v, "p_tun", "TUN", fmt_signed(sel_tune.to_i64()), s.param_focus is .TrackTune, .TrackTune)
+                }
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    draw_param_chip(mut v, "p_dec", "DEC", pad3_u(sel_dec.to_u64()), s.param_focus is .TrackDecay, .TrackDecay)
+                    draw_param_chip(mut v, "p_ton", "TON", pad3_u(sel_ton.to_u64()), s.param_focus is .TrackTone, .TrackTone)
+                }
+                v.text("</> len · e/E euclid · m/s mute/solo", foreground: c_dim())
+            }
+
+            v.divider(foreground: c_border(), border: .Single, axis: .Vertical)
+
+            // Right: Selected Step P-Lock Inspector
+            v.col(width: .Fill, height: .fixed(4)) { v =>
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    let st_state = if !sel_st.active {
+                        "OFF"
+                    } else if sel_st.velocity >= 115 {
+                        "ACC ${sel_st.velocity}"
+                    } else if sel_st.velocity < 75 {
+                        "GHO ${sel_st.velocity}"
+                    } else {
+                        "VEL ${sel_st.velocity}"
+                    }
+                    v.text("STEP ${pad2(s.cursor_step + 1)} · $st_state", foreground: c_ink(), bold: true)
+                    v.spacer(.Fill, .fixed(1))
+                    if sel_st.has_plock() {
+                        v.text("P-LOCK", foreground: c_cyan(), bold: true)
+                    } else {
+                        v.text("CLEAN", foreground: c_dim())
+                    }
+                }
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    draw_param_chip(mut v, "p_spit", "PIT", "${fmt_signed(sel_st.pitch.to_i64())}st", s.param_focus is .StepPitch, .StepPitch)
+                    draw_param_chip(mut v, "p_sdec", "DEC", "${fmt_signed(sel_st.decay.to_i64())}%", s.param_focus is .StepDecay, .StepDecay)
+                }
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    draw_param_chip(mut v, "p_sprb", "PRB", "${sel_st.probability}%", s.param_focus is .StepProb, .StepProb)
+                    draw_param_chip(mut v, "p_srat", "RAT", "${sel_st.ratchet}x", s.param_focus is .StepRatchet, .StepRatchet)
+                }
+                v.text("f param · +/- val · r ratch · 0 clr", foreground: c_dim())
+            }
+        }
+
+        v.spacer(.Fill, .Fill)
+        v.divider(foreground: c_border(), border: .Single)
+
+        // 6. Status Bar + Keybinding Hints
+        v.row(width: .Fill, height: .fixed(1), background: c_raised(), padding: .x(1), gap: 1) { v =>
+            v.text_untrusted(s.status_msg, foreground: c_ink())
+            v.spacer(.Fill, .fixed(1))
+            let dirty_mark = if s.dirty_save { "*" } else { "" }
+            v.text_untrusted("${s.file_path}$dirty_mark", foreground: c_muted())
+        }
+
+        v.row(width: .Fill, height: .fixed(1), padding: .x(1), gap: 2) { v =>
+            draw_hint(mut v, "Space", "Play")
+            draw_hint(mut v, "x", "Step")
+            draw_hint(mut v, "v", "Vel")
+            draw_hint(mut v, "[/]", "BPM")
+            draw_hint(mut v, "A-D", "Bank")
+            draw_hint(mut v, "w", "Save")
+            draw_hint(mut v, "b", "FLAC")
+            draw_hint(mut v, "?", "Help")
+            draw_hint(mut v, "q", "Quit")
+        }
+
+        // Optional Help Overlay
+        if s.show_help {
+            v.overlay(
+                "help_modal",
+                width: .fixed(58),
+                height: .fixed(17),
+                background: c_raised(),
+                border: .Rounded,
+                border_color: c_amber(),
+                padding: .xy(2, 1),
+                anchor: .Center,
+                backdrop: true,
+                backdrop_alpha: 160,
+            ) { v =>
+                v.text("TAKT · CONTROLS", foreground: c_amber(), bold: true)
+                v.divider(foreground: c_border(), border: .Single)
+                v.text("h/j/k/l or Arrows   Move cursor (or click any pad)", foreground: c_ink())
+                v.text("Space               Play / Stop transport", foreground: c_ink())
+                v.text("x / Enter           Toggle step · v Cycle velocity", foreground: c_ink())
+                v.text("p                   Audition selected drum voice", foreground: c_ink())
+                v.text("1-8 / m / s         Quick mute / Mute / Solo track", foreground: c_ink())
+                v.text("< / >               Track length 1..32 (polyrhythm!)", foreground: c_ink())
+                v.text("Tab                 Switch step page (01-16 / 17-32)", foreground: c_ink())
+                v.text("e / E               Euclidean rhythm / Rotate hits", foreground: c_ink())
+                v.text("f / +/- / r / 0     Select param / Adjust / Ratchet / Reset", foreground: c_ink())
+                v.text("[ / ]  { / }        Tempo ±1 / ±5 BPM · , / . Swing", foreground: c_ink())
+                v.text("A / B / C / D       Switch pattern bank · R Reset bar", foreground: c_ink())
+                v.text("w / b / c           Save TOML / Bounce FLAC / Clear track", foreground: c_ink())
+                v.spacer(.Fill, .Fill)
+                v.text("Press Esc or ? to close", foreground: c_muted())
+            }
+            v.on_backdrop_click(UiMsg.CloseHelp)
+        }
+    }
+}
+
+priv fn step_cell_visual(
+    st: Step,
+    in_len: bool,
+    is_cursor: bool,
+    is_play: bool,
+    audible: bool,
+    even_group: bool,
+) -> (tui.Color, tui.Color, str, bool) {
+    if !in_len {
+        let bg = if is_cursor { c_pad_cursor() } else { c_sunken() }
+        let fg = if is_cursor { c_muted() } else { c_dim() }
+        let g = if is_cursor { "[·]" } else { "   " }
+        return (bg, fg, g, false)
+    }
+
+    let base_bg = if even_group { c_pad_beat() } else { c_pad() }
+    let plock = st.has_plock()
+
+    if !st.active {
+        let bg = if is_cursor {
+            c_pad_cursor()
+        } else if is_play {
+            c_border()
+        } else {
+            base_bg
+        }
+        let fg = if is_cursor {
+            c_ink()
+        } else if is_play {
+            c_amber()
+        } else {
+            c_dim()
+        }
+        let g = if is_cursor { "[·]" } else if is_play { " ┼ " } else { " · " }
+        return (bg, fg, g, is_cursor || is_play)
+    }
+
+    // Active step glyph reflects velocity + p-lock status
+    let core = if plock {
+        if st.velocity >= 115 { "◆" } else { "◈" }
+    } else if st.velocity >= 115 {
+        "█"
+    } else if st.velocity < 75 {
+        "▪"
+    } else {
+        "■"
+    }
+    let glyph = if is_cursor { "[$core]" } else { " $core " }
+
+    if is_play && audible {
+        let bg = if plock { c_cyan() } else { c_amber() }
+        return (bg, c_dark_ink(), glyph, true)
+    }
+
+    let bg = if is_cursor { c_pad_cursor() } else { base_bg }
+    let fg = if !audible {
+        c_dim()
+    } else if plock {
+        c_cyan()
+    } else if st.velocity >= 115 {
+        c_red()
+    } else if st.velocity < 75 {
+        c_ochre()
+    } else {
+        c_amber()
+    }
+    (bg, fg, glyph, is_cursor || st.velocity >= 115 || plock)
+}
+
+priv fn draw_param_chip(
+    mut v: tui.View<UiMsg>,
+    key: str,
+    name: str,
+    val: str,
+    focused: bool,
+    target: ParamFocus,
+) {
+    let bg = if focused { c_amber() } else { c_pad() }
+    let fg_k = if focused { c_dark_ink() } else { c_muted() }
+    let fg_v = if focused { c_dark_ink() } else { c_ink() }
+    v.box_keyed(key, height: .fixed(1), background: bg, padding: .x(1)) { v =>
+        v.rich { v =>
+            v.span("$name ", tui.Style { foreground: fg_k, bold: focused })
+            v.span(val, tui.Style { foreground: fg_v, bold: true })
+        }
+    }
+    v.on_click(UiMsg.SelectParam { param: target })
+}
+
+priv fn draw_hint(mut v: tui.View<UiMsg>, key: str, label: str) {
+    v.rich { v =>
+        v.span(key, tui.Style { foreground: c_amber(), bold: true })
+        v.span(" ", tui.Style { foreground: c_muted() })
+        v.span(label, tui.Style { foreground: c_muted() })
+    }
+}

@@ -1,0 +1,433 @@
+namespace takt
+
+pub const MAX_VOICES: u64 = 16
+pub const SCOPE_SAMPLES: u64 = 64
+
+priv const SR: f64 = 44100.0
+priv const INV_SR: f64 = 1.0 / 44100.0
+priv const TAU: f64 = 6.28318530717958647692
+priv const PI: f64 = 3.14159265358979323846
+priv const HAT_RATIOS: [f64; 6] = [205.3, 304.4, 369.6, 522.7, 540.0, 800.0]
+
+/// Deterministic xorshift64* generator for audio noise and probability triggers.
+@derive(Copy, Eq)
+pub struct Rng {
+    pub state: u64 = 0x9e37_79b9_7f4a_7c15
+}
+
+pub fn Rng.seeded(seed: u64) -> Rng {
+    let s = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed }
+    Rng { state: s }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    let x = r.state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    r.state = x
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+}
+
+/// Uniform bipolar white noise in `[-1.0, 1.0]`.
+pub fn Rng.next_noise(mut r: Rng) -> f64 {
+    let bits = (r.next_u64() >> 40).to_f64()
+    (bits / 8388608.0) - 1.0
+}
+
+/// Returns true with `percent`% probability (`0..=100`).
+pub fn Rng.roll_percent(mut r: Rng, percent: u8) -> bool {
+    if percent >= 100 { return true }
+    if percent == 0 { return false }
+    (r.next_u64() % 100) < percent.to_u64()
+}
+
+/// Active synthesizer voice state (flat inline struct for zero-alloc mixing).
+pub struct Voice {
+    pub active: bool = false
+    pub kind: VoiceKind = VoiceKind.Kick
+    pub age: u64 = 0
+    pub phase: f64 = 0.0
+    pub phase2: f64 = 0.0
+    pub hat_phases: [f64; 6] = [0.0; 6]
+    pub ic1eq: f64 = 0.0
+    pub ic2eq: f64 = 0.0
+    pub gain_l: f64 = 0.0
+    pub gain_r: f64 = 0.0
+    pub base_freq: f64 = 52.0
+    pub amp_env: f64 = 0.0
+    pub amp_decay: f64 = 0.999
+    pub pitch_env: f64 = 0.0
+    pub pitch_decay: f64 = 0.99
+    pub body_env: f64 = 0.0
+    pub body_decay: f64 = 0.99
+    pub tone: f64 = 0.5
+    pub choking: bool = false
+    pub choke_env: f64 = 1.0
+}
+
+priv fn pitch_ratio(semitones: f64) -> f64 {
+    std.f64.exp2(semitones / 12.0)
+}
+
+priv fn exp_decay_coeff(tau_sec: f64) -> f64 {
+    let safe_tau = if tau_sec < 0.002 { 0.002 } else { tau_sec }
+    std.f64.exp(-1.0 / (safe_tau * SR))
+}
+
+/// Computes equal-power stereo gains from track volume (`0..=100`), velocity (`0..=127`),
+/// and pan (`-64..=64`).
+priv fn stereo_gains(volume: u8, velocity: u8, pan: i8) -> (f64, f64) {
+    let amp = (volume.to_f64() / 100.0) * (velocity.to_f64() / 127.0)
+    // Equal-power pan law over [0, PI/2]
+    let p_norm = (pan.to_f64() + 64.0) / 128.0
+    let p_clamped = std.f64.clamp(p_norm, 0.0, 1.0)
+    let angle = p_clamped * (PI * 0.5)
+    let (s, c) = std.f64.sin_cos(angle)
+    (amp * c, amp * s)
+}
+
+priv fn empty_voices() -> [Voice; 16] {
+    [
+        Voice {}, Voice {}, Voice {}, Voice {},
+        Voice {}, Voice {}, Voice {}, Voice {},
+        Voice {}, Voice {}, Voice {}, Voice {},
+        Voice {}, Voice {}, Voice {}, Voice {},
+    ]
+}
+
+/// Pre-allocates a zero-heap-allocation polyphonic drum synthesizer and master bus mixer.
+pub struct Mixer {
+    pub voices: [Voice; 16] = empty_voices()
+    pub rng: Rng = Rng {}
+    pub peak_l: f32 = 0.0
+    pub peak_r: f32 = 0.0
+    pub scope: [f32; 64] = [0.0; 64]
+    pub scope_pos: u64 = 0
+}
+
+pub fn Mixer.new(seed: u64) -> Mixer {
+    Mixer { rng: Rng.seeded(seed) }
+}
+
+/// Finds a free voice slot, or steals the oldest / quietest voice.
+priv fn Mixer.alloc_slot(m: Mixer, kind: VoiceKind) -> u64 {
+    // Re-triggering monophonic voices (Bass or Kick) cleanly steals the same kind first.
+    if kind is .Bass {
+        for i in 0..MAX_VOICES {
+            if m.voices[i].active && (m.voices[i].kind is .Bass) {
+                return i
+            }
+        }
+    }
+    for i in 0..MAX_VOICES {
+        if !m.voices[i].active {
+            return i
+        }
+    }
+    let best: u64 = 0
+    let oldest: u64 = m.voices[0].age
+    for i in 1..MAX_VOICES {
+        if m.voices[i].age > oldest {
+            oldest = m.voices[i].age
+            best = i
+        }
+    }
+    best
+}
+
+/// Triggers a drum/synth voice from track defaults plus per-step p-locks.
+pub fn Mixer.trigger(mut m: Mixer, track: Track, step: Step) {
+    // Closed hat smoothly chokes any ringing open hat, like an analog drum machine.
+    if track.kind is .ClosedHat {
+        for i in 0..MAX_VOICES {
+            if m.voices[i].active && (m.voices[i].kind is .OpenHat) {
+                m.voices[i].choking = true
+            }
+        }
+    }
+
+    let slot = m.alloc_slot(track.kind)
+    let (gain_l, gain_r) = stereo_gains(track.volume, step.velocity, track.pan)
+    let semi = track.tune.to_f64() + step.pitch.to_f64()
+    let pr = pitch_ratio(semi)
+    let eff_decay = clamp_i64(track.decay.to_i64() + step.decay.to_i64(), 6, 120).to_f64() / 100.0
+    let tone = clamp_u8(track.tone, 0, 100).to_f64() / 100.0
+
+    let v = match track.kind {
+        .Kick => Voice {
+            active: true,
+            kind: .Kick,
+            gain_l: gain_l * 1.15,
+            gain_r: gain_r * 1.15,
+            base_freq: 48.0 * pr,
+            amp_env: 1.0,
+            amp_decay: exp_decay_coeff(0.08 + eff_decay * 0.42),
+            pitch_env: 1.0,
+            pitch_decay: exp_decay_coeff(0.024 + tone * 0.016),
+            tone,
+        },
+        .Snare => Voice {
+            active: true,
+            kind: .Snare,
+            gain_l: gain_l * 0.95,
+            gain_r: gain_r * 0.95,
+            base_freq: 185.0 * pr,
+            amp_env: 1.0,
+            amp_decay: exp_decay_coeff(0.05 + eff_decay * 0.22),
+            pitch_env: 1.0,
+            pitch_decay: exp_decay_coeff(0.018),
+            body_env: 1.0,
+            body_decay: exp_decay_coeff(0.032 + eff_decay * 0.05),
+            tone,
+        },
+        .Clap => Voice {
+            active: true,
+            kind: .Clap,
+            gain_l: gain_l * 0.95,
+            gain_r: gain_r * 0.95,
+            base_freq: 1050.0 * pr,
+            amp_env: 1.0,
+            amp_decay: exp_decay_coeff(0.06 + eff_decay * 0.24),
+            tone,
+        },
+        .ClosedHat => Voice {
+            active: true,
+            kind: .ClosedHat,
+            gain_l: gain_l * 0.65,
+            gain_r: gain_r * 0.65,
+            base_freq: pr,
+            amp_env: 1.0,
+            amp_decay: exp_decay_coeff(0.015 + eff_decay * 0.085),
+            tone,
+        },
+        .OpenHat => Voice {
+            active: true,
+            kind: .OpenHat,
+            gain_l: gain_l * 0.62,
+            gain_r: gain_r * 0.62,
+            base_freq: pr,
+            amp_env: 1.0,
+            amp_decay: exp_decay_coeff(0.12 + eff_decay * 0.55),
+            tone,
+        },
+        .Tom => Voice {
+            active: true,
+            kind: .Tom,
+            gain_l: gain_l * 0.95,
+            gain_r: gain_r * 0.95,
+            base_freq: 92.0 * pr,
+            amp_env: 1.0,
+            amp_decay: exp_decay_coeff(0.08 + eff_decay * 0.34),
+            pitch_env: 1.0,
+            pitch_decay: exp_decay_coeff(0.035),
+            tone,
+        },
+        .Rim => Voice {
+            active: true,
+            kind: .Rim,
+            gain_l: gain_l * 0.85,
+            gain_r: gain_r * 0.85,
+            base_freq: 460.0 * pr,
+            amp_env: 1.0,
+            amp_decay: exp_decay_coeff(0.014 + eff_decay * 0.08),
+            pitch_env: 1.0,
+            pitch_decay: exp_decay_coeff(0.005),
+            tone,
+        },
+        .Bass => Voice {
+            active: true,
+            kind: .Bass,
+            gain_l: gain_l * 0.88,
+            gain_r: gain_r * 0.88,
+            base_freq: 65.4063913 * pr,
+            amp_env: 1.0,
+            amp_decay: exp_decay_coeff(0.09 + eff_decay * 0.45),
+            pitch_env: 1.0,
+            pitch_decay: exp_decay_coeff(0.04 + eff_decay * 0.18),
+            tone,
+        },
+    }
+    m.voices[slot] = v
+}
+
+/// Cytomic 2-pole State-Variable Filter step returning `(lowpass, bandpass, highpass)`.
+@inline
+priv fn svf_step(mut ic1eq: f64, mut ic2eq: f64, input: f64, cutoff_hz: f64, q: f64) -> (f64, f64, f64) {
+    let fc = std.f64.clamp(cutoff_hz, 30.0, 18000.0)
+    let g = std.f64.tan(PI * fc * INV_SR)
+    let k = 1.0 / q
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let a2 = g * a1
+    let a3 = g * a2
+    let v3 = input - ic2eq
+    let v1 = a1 * ic1eq + a2 * v3
+    let v2 = ic2eq + a2 * ic1eq + a3 * v3
+    ic1eq = 2.0 * v1 - ic1eq
+    ic2eq = 2.0 * v2 - ic2eq
+    let hp = input - k * v1 - v2
+    (v2, v1, hp)
+}
+
+/// Advances one voice by one sample and returns its mono output.
+priv fn voice_tick(mut v: Voice, mut rng: Rng) -> f64 {
+    if !v.active { return 0.0 }
+
+    let sample: f64 = match v.kind {
+        .Kick => {
+            let freq = v.base_freq * (1.0 + 3.4 * v.pitch_env)
+            v.phase = v.phase + freq * INV_SR
+            if v.phase >= 1.0 { v.phase = v.phase - 1.0 }
+            let body = std.f64.sin(TAU * v.phase)
+            let pe2 = v.pitch_env * v.pitch_env
+            let click = (pe2 * pe2 * pe2) * (0.25 + 0.55 * v.tone) * std.f64.sin(TAU * v.phase * 3.5)
+            let attack = if v.age < 16 { (v.age + 1).to_f64() / 16.0 } else { 1.0 }
+            let drive = 1.15 + 1.1 * v.tone
+            let raw = (body + click) * v.amp_env * attack
+            v.amp_env = v.amp_env * v.amp_decay
+            v.pitch_env = v.pitch_env * v.pitch_decay
+            std.f64.tanh(raw * drive)
+        },
+        .Snare => {
+            let freq = v.base_freq * (1.0 + 0.55 * v.pitch_env)
+            v.phase = v.phase + freq * INV_SR
+            if v.phase >= 1.0 { v.phase = v.phase - 1.0 }
+            v.phase2 = v.phase2 + (freq * 1.48) * INV_SR
+            if v.phase2 >= 1.0 { v.phase2 = v.phase2 - 1.0 }
+            let body = (std.f64.sin(TAU * v.phase) * 0.72 + std.f64.sin(TAU * v.phase2) * 0.28) * v.body_env
+            let n = rng.next_noise()
+            let (_, bp, hp) = svf_step(mut v.ic1eq, mut v.ic2eq, n, 1700.0 + 2200.0 * v.tone, 0.9)
+            let wire = (bp * 0.65 + hp * 0.45) * v.amp_env
+            v.amp_env = v.amp_env * v.amp_decay
+            v.body_env = v.body_env * v.body_decay
+            v.pitch_env = v.pitch_env * v.pitch_decay
+            let mix = body * (0.95 - 0.45 * v.tone) + wire * (0.55 + 0.55 * v.tone)
+            std.f64.tanh(mix * 1.25)
+        },
+        .Clap => {
+            // Classic 3-burst staggered handclap + decaying room tail
+            let burst_env: f64 = if v.age < 441 {
+                1.0 - (v.age.to_f64() / 441.0)
+            } else if v.age < 882 {
+                1.0 - ((v.age - 441).to_f64() / 441.0)
+            } else if v.age < 1323 {
+                1.0 - ((v.age - 882).to_f64() / 441.0)
+            } else {
+                v.amp_env = v.amp_env * v.amp_decay
+                v.amp_env * 0.78
+            }
+            let n = rng.next_noise()
+            let (_, bp, _) = svf_step(mut v.ic1eq, mut v.ic2eq, n, v.base_freq + 650.0 * v.tone, 1.55)
+            std.f64.tanh(bp * burst_env * 2.1)
+        },
+        .ClosedHat | .OpenHat => {
+            // 6-oscillator 808 metallic square bank + crisp highpass
+            let metal = 0.0
+            for k in 0..6u64 {
+                let f = HAT_RATIOS[k] * v.base_freq
+                let ph = v.hat_phases[k] + f * INV_SR
+                if ph >= 1.0 { ph = ph - std.f64.floor(ph) }
+                v.hat_phases[k] = ph
+                let sq: f64 = if ph < 0.5 { 1.0 } else { -1.0 }
+                metal = metal + sq
+            }
+            let src = (metal / 6.0) * 0.82 + rng.next_noise() * 0.18
+            let (_, _, hp) = svf_step(mut v.ic1eq, mut v.ic2eq, src, 5200.0 + 3800.0 * v.tone, 1.2)
+            let sig = hp * v.amp_env
+            v.amp_env = v.amp_env * v.amp_decay
+            sig
+        },
+        .Tom => {
+            let freq = v.base_freq * (1.0 + 1.25 * v.pitch_env)
+            v.phase = v.phase + freq * INV_SR
+            if v.phase >= 1.0 { v.phase = v.phase - 1.0 }
+            let body = std.f64.sin(TAU * v.phase) + 0.18 * v.tone * std.f64.sin(TAU * 2.0 * v.phase)
+            let attack = if v.age < 14 { (v.age + 1).to_f64() / 14.0 } else { 1.0 }
+            let sig = body * v.amp_env * attack
+            v.amp_env = v.amp_env * v.amp_decay
+            v.pitch_env = v.pitch_env * v.pitch_decay
+            std.f64.tanh(sig * 1.15)
+        },
+        .Rim => {
+            v.phase = v.phase + v.base_freq * INV_SR
+            if v.phase >= 1.0 { v.phase = v.phase - 1.0 }
+            v.phase2 = v.phase2 + (v.base_freq * 3.62) * INV_SR
+            if v.phase2 >= 1.0 { v.phase2 = v.phase2 - 1.0 }
+            let ping = std.f64.sin(TAU * v.phase) * 0.65 + std.f64.sin(TAU * v.phase2) * (0.35 + 0.35 * v.tone)
+            let knock = rng.next_noise() * v.pitch_env * 0.6
+            let (_, bp, _) = svf_step(mut v.ic1eq, mut v.ic2eq, ping + knock, 900.0 + 1400.0 * v.tone, 1.6)
+            let sig = (ping * 0.55 + bp * 0.75) * v.amp_env
+            v.amp_env = v.amp_env * v.amp_decay
+            v.pitch_env = v.pitch_env * v.pitch_decay
+            std.f64.tanh(sig * 1.35)
+        },
+        .Bass => {
+            v.phase = v.phase + v.base_freq * INV_SR
+            if v.phase >= 1.0 { v.phase = v.phase - 1.0 }
+            let saw = 2.0 * v.phase - 1.0
+            let sub = std.f64.sin(TAU * v.phase)
+            let osc = saw * (0.35 + 0.55 * v.tone) + sub * (0.65 - 0.25 * v.tone)
+            let cutoff = 130.0 + (260.0 + 2600.0 * v.tone) * (0.18 + 0.82 * v.pitch_env)
+            let (lp, _, _) = svf_step(mut v.ic1eq, mut v.ic2eq, osc, cutoff, 2.2)
+            let attack = if v.age < 32 { (v.age + 1).to_f64() / 32.0 } else { 1.0 }
+            let sig = lp * v.amp_env * attack
+            v.amp_env = v.amp_env * v.amp_decay
+            v.pitch_env = v.pitch_env * v.pitch_decay
+            std.f64.tanh(sig * 1.25)
+        },
+    }
+
+    v.age = v.age + 1
+    let out = if v.choking {
+        v.choke_env = v.choke_env * 0.96
+        if v.choke_env < 0.001 { v.active = false }
+        sample * v.choke_env
+    } else {
+        sample
+    }
+
+    if v.age > 1400 && v.amp_env < 0.0004 {
+        v.active = false
+    }
+    out
+}
+
+/// Renders interleaved stereo `f32` samples (`L, R, L, R, ...`) in-place with zero heap allocations.
+pub fn Mixer.render_interleaved(mut m: Mixer, mut out_lr: [f32]) {
+    let frames = out_lr.len() / 2
+    let pk_l: f64 = m.peak_l.to_f64()
+    let pk_r: f64 = m.peak_r.to_f64()
+
+    for fi in 0..frames {
+        let sum_l = 0.0
+        let sum_r = 0.0
+        for vi in 0..MAX_VOICES {
+            if m.voices[vi].active {
+                let s = voice_tick(mut m.voices[vi], mut m.rng)
+                sum_l = sum_l + s * m.voices[vi].gain_l
+                sum_r = sum_r + s * m.voices[vi].gain_r
+            }
+        }
+        // Master bus warm soft-clipper
+        let out_l = std.f64.tanh(sum_l * 0.85) * 0.96
+        let out_r = std.f64.tanh(sum_r * 0.85) * 0.96
+        out_lr[fi * 2] = out_l.to_f32()
+        out_lr[fi * 2 + 1] = out_r.to_f32()
+
+        let al = std.f64.abs(out_l)
+        let ar = std.f64.abs(out_r)
+        pk_l = if al > pk_l { al } else { pk_l * 0.9994 }
+        pk_r = if ar > pk_r { ar } else { pk_r * 0.9994 }
+
+        // Downsample 8:1 into 64-point oscilloscope ring
+        if (fi & 7) == 0 {
+            let mono = ((out_l + out_r) * 0.5).to_f32()
+            m.scope[m.scope_pos % SCOPE_SAMPLES] = mono
+            m.scope_pos = m.scope_pos + 1
+        }
+    }
+
+    m.peak_l = pk_l.to_f32()
+    m.peak_r = pk_r.to_f32()
+}

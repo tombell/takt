@@ -1,0 +1,550 @@
+namespace takt
+
+pub const NUM_TRACKS: u64 = 8
+pub const MAX_STEPS: u64 = 32
+pub const PAGE_STEPS: u64 = 16
+pub const NUM_BANKS: u64 = 4
+pub const SAMPLE_RATE: u32 = 44_100
+pub const MIN_BPM: u16 = 40
+pub const MAX_BPM: u16 = 300
+pub const MIN_SWING: u8 = 50
+pub const MAX_SWING: u8 = 75
+
+@derive(Copy, Eq, Ord, Show)
+pub enum VoiceKind {
+    Kick,
+    Snare,
+    Clap,
+    ClosedHat,
+    OpenHat,
+    Tom,
+    Rim,
+    Bass,
+}
+
+pub fn VoiceKind.from_index(idx: u64) -> VoiceKind {
+    match idx {
+        0 => .Kick,
+        1 => .Snare,
+        2 => .Clap,
+        3 => .ClosedHat,
+        4 => .OpenHat,
+        5 => .Tom,
+        6 => .Rim,
+        _ => .Bass,
+    }
+}
+
+pub fn VoiceKind.to_index(k: VoiceKind) -> u64 {
+    match k {
+        .Kick => 0,
+        .Snare => 1,
+        .Clap => 2,
+        .ClosedHat => 3,
+        .OpenHat => 4,
+        .Tom => 5,
+        .Rim => 6,
+        .Bass => 7,
+    }
+}
+
+pub fn VoiceKind.short_name(k: VoiceKind) -> str {
+    match k {
+        .Kick => "BD",
+        .Snare => "SD",
+        .Clap => "CP",
+        .ClosedHat => "CH",
+        .OpenHat => "OH",
+        .Tom => "LT",
+        .Rim => "RS",
+        .Bass => "BS",
+    }
+}
+
+pub fn VoiceKind.label(k: VoiceKind) -> str {
+    match k {
+        .Kick => "KICK",
+        .Snare => "SNARE",
+        .Clap => "CLAP",
+        .ClosedHat => "CL HAT",
+        .OpenHat => "OP HAT",
+        .Tom => "LOW TOM",
+        .Rim => "RIM PERC",
+        .Bass => "SUB BASS",
+    }
+}
+
+pub fn VoiceKind.from_name(s: str) -> Option<VoiceKind> {
+    if s == "BD" || s == "kick" || s == "Kick" { return .Some(.Kick) }
+    if s == "SD" || s == "snare" || s == "Snare" { return .Some(.Snare) }
+    if s == "CP" || s == "clap" || s == "Clap" { return .Some(.Clap) }
+    if s == "CH" || s == "closed_hat" || s == "ClosedHat" { return .Some(.ClosedHat) }
+    if s == "OH" || s == "open_hat" || s == "OpenHat" { return .Some(.OpenHat) }
+    if s == "LT" || s == "tom" || s == "Tom" { return .Some(.Tom) }
+    if s == "RS" || s == "rim" || s == "Rim" { return .Some(.Rim) }
+    if s == "BS" || s == "bass" || s == "Bass" { return .Some(.Bass) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParamFocus {
+    StepPitch,
+    StepDecay,
+    StepProb,
+    StepRatchet,
+    TrackVol,
+    TrackTune,
+    TrackDecay,
+    TrackTone,
+    TrackPan,
+}
+
+pub fn ParamFocus.next(p: ParamFocus) -> ParamFocus {
+    match p {
+        .StepPitch => .StepDecay,
+        .StepDecay => .StepProb,
+        .StepProb => .StepRatchet,
+        .StepRatchet => .TrackVol,
+        .TrackVol => .TrackTune,
+        .TrackTune => .TrackDecay,
+        .TrackDecay => .TrackTone,
+        .TrackTone => .TrackPan,
+        .TrackPan => .StepPitch,
+    }
+}
+
+pub fn ParamFocus.prev(p: ParamFocus) -> ParamFocus {
+    match p {
+        .StepPitch => .TrackPan,
+        .StepDecay => .StepPitch,
+        .StepProb => .StepDecay,
+        .StepRatchet => .StepProb,
+        .TrackVol => .StepRatchet,
+        .TrackTune => .TrackVol,
+        .TrackDecay => .TrackTune,
+        .TrackTone => .TrackDecay,
+        .TrackPan => .TrackTone,
+    }
+}
+
+pub fn ParamFocus.label(p: ParamFocus) -> str {
+    match p {
+        .StepPitch => "STEP PITCH",
+        .StepDecay => "STEP DECAY",
+        .StepProb => "STEP PROB",
+        .StepRatchet => "STEP RATCHET",
+        .TrackVol => "TRK VOL",
+        .TrackTune => "TRK TUNE",
+        .TrackDecay => "TRK DECAY",
+        .TrackTone => "TRK TONE",
+        .TrackPan => "TRK PAN",
+    }
+}
+
+/// One sequencer step with velocity and Elektron-style parameter locks.
+@derive(Copy, Eq, Show)
+pub struct Step {
+    pub active: bool = false
+    pub velocity: u8 = 100
+    pub pitch: i8 = 0
+    pub decay: i8 = 0
+    pub probability: u8 = 100
+    pub ratchet: u8 = 1
+}
+
+pub fn Step.off() -> Step { Step {} }
+
+pub fn Step.hit(velocity: u8) -> Step {
+    Step { active: true, velocity: clamp_u8(velocity, 1, 127) }
+}
+
+pub fn Step.has_plock(s: Step) -> bool {
+    s.pitch != 0 || s.decay != 0 || s.probability != 100 || s.ratchet != 1
+}
+
+pub fn Step.clear_plocks(s: Step) -> Step {
+    Step { active: s.active, velocity: s.velocity }
+}
+
+pub fn Step.cycle_velocity(s: Step) -> Step {
+    if !s.active {
+        return Step { active: true, velocity: 100, ..s }
+    }
+    let next_v: u8 = if s.velocity < 75 {
+        100
+    } else if s.velocity < 115 {
+        127
+    } else {
+        56
+    }
+    Step { velocity: next_v, ..s }
+}
+
+/// One drum/synth track with independent polyrhythmic step length (`1..=32`).
+@derive(Eq)
+pub struct Track {
+    pub kind: VoiceKind
+    pub length: u8 = 16
+    pub volume: u8 = 84
+    pub pan: i8 = 0
+    pub tune: i8 = 0
+    pub decay: u8 = 50
+    pub tone: u8 = 55
+    pub muted: bool = false
+    pub solo: bool = false
+    pub euclid_pulses: u8 = 0
+    pub euclid_rot: u8 = 0
+    pub steps: [Step; 32] = [Step {}; 32]
+}
+
+pub fn Track.default_for(kind: VoiceKind) -> Track {
+    match kind {
+        .Kick => Track { kind, volume: 92, pan: 0, tune: 0, decay: 58, tone: 45 },
+        .Snare => Track { kind, volume: 84, pan: -4, tune: 0, decay: 46, tone: 62 },
+        .Clap => Track { kind, volume: 78, pan: 8, tune: 0, decay: 52, tone: 58 },
+        .ClosedHat => Track { kind, volume: 66, pan: -14, tune: 0, decay: 26, tone: 70 },
+        .OpenHat => Track { kind, volume: 64, pan: -12, tune: 0, decay: 62, tone: 68 },
+        .Tom => Track { kind, volume: 76, pan: 18, tune: 0, decay: 54, tone: 44 },
+        .Rim => Track { kind, volume: 72, pan: 22, tune: 0, decay: 30, tone: 66 },
+        .Bass => Track { kind, volume: 82, pan: 0, tune: 0, decay: 52, tone: 48 },
+    }
+}
+
+pub fn Track.active_step_for(t: Track, global_step: u64) -> u64 {
+    let len = clamp_u8(t.length, 1, 32).to_u64()
+    global_step % len
+}
+
+pub fn Track.clear_steps(mut t: Track) {
+    for i in 0..MAX_STEPS {
+        t.steps[i] = Step.off()
+    }
+    t.euclid_pulses = 0
+    t.euclid_rot = 0
+}
+
+/// One pattern bank holding tempo, swing, and 8 tracks.
+@derive(Eq)
+pub struct Pattern {
+    pub bpm: u16 = 124
+    pub swing: u8 = 54
+    pub tracks: [Track; 8]
+}
+
+pub fn Pattern.empty(bpm: u16, swing: u8) -> Pattern {
+    Pattern {
+        bpm: clamp_u16(bpm, MIN_BPM, MAX_BPM),
+        swing: clamp_u8(swing, MIN_SWING, MAX_SWING),
+        tracks: [
+            Track.default_for(.Kick),
+            Track.default_for(.Snare),
+            Track.default_for(.Clap),
+            Track.default_for(.ClosedHat),
+            Track.default_for(.OpenHat),
+            Track.default_for(.Tom),
+            Track.default_for(.Rim),
+            Track.default_for(.Bass),
+        ],
+    }
+}
+
+pub fn Pattern.any_solo(p: Pattern) -> bool {
+    for i in 0..NUM_TRACKS {
+        if p.tracks[i].solo { return true }
+    }
+    false
+}
+
+pub fn Pattern.track_audible(p: Pattern, idx: u64) -> bool {
+    if idx >= NUM_TRACKS { return false }
+    if p.tracks[idx].muted { return false }
+    if p.any_solo() { return p.tracks[idx].solo }
+    true
+}
+
+/// Full project with 4 switchable pattern banks (A, B, C, D).
+@derive(Eq)
+pub struct Project {
+    pub active_bank: u8 = 0
+    pub banks: [Pattern; 4]
+}
+
+pub fn bank_name(idx: u8) -> str {
+    match idx {
+        0 => "A",
+        1 => "B",
+        2 => "C",
+        _ => "D",
+    }
+}
+
+pub fn bank_from_name(s: str) -> Option<u8> {
+    if s == "A" || s == "a" || s == "0" || s == "1" { return .Some(0) }
+    if s == "B" || s == "b" || s == "2" { return .Some(1) }
+    if s == "C" || s == "c" || s == "3" { return .Some(2) }
+    if s == "D" || s == "d" || s == "4" { return .Some(3) }
+    .None
+}
+
+pub fn Project.starter() -> Project {
+    Project {
+        active_bank: 0,
+        banks: [
+            starter_house_pattern(),
+            starter_break_pattern(),
+            starter_polyrhythm_pattern(),
+            Pattern.empty(120, 50),
+        ],
+    }
+}
+
+pub fn clamp_u8(v: u8, lo: u8, hi: u8) -> u8 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_u16(v: u16, lo: u16, hi: u16) -> u16 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_i8(v: i8, lo: i8, hi: i8) -> i8 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Computes an evenly spaced Euclidean rhythm of `pulses` hits over `steps` slots,
+/// rotated right by `rotation`. Returns a fixed 32-element mask.
+pub fn euclidean_mask(pulses: u8, steps: u8, rotation: u8) -> [bool; 32] {
+    let out: [bool; 32] = [false; 32]
+    let n = clamp_u8(steps, 1, 32).to_u64()
+    let k = if pulses.to_u64() > n { n } else { pulses.to_u64() }
+    if k == 0 { return out }
+    let rot = rotation.to_u64() % n
+    for i in 0..n {
+        if (i * k) % n < k {
+            let pos = (i + rot) % n
+            out[pos] = true
+        }
+    }
+    out
+}
+
+/// Applies an Euclidean rhythm to `t`, preserving any existing p-locks on active steps.
+pub fn apply_euclidean(mut t: Track, pulses: u8, rotation: u8) {
+    let len = clamp_u8(t.length, 1, 32)
+    let k = if pulses > len { len } else { pulses }
+    let rot = rotation % len
+    let mask = euclidean_mask(k, len, rot)
+    for i in 0..len.to_u64() {
+        if mask[i] {
+            let v: u8 = if i % 4 == 0 { 118 } else { 96 }
+            let cur = t.steps[i]
+            t.steps[i] = Step { active: true, velocity: if cur.active { cur.velocity } else { v }, ..cur }
+        } else {
+            t.steps[i] = Step { active: false, ..t.steps[i] }
+        }
+    }
+    t.euclid_pulses = k
+    t.euclid_rot = rot
+}
+
+/// Cycles the track's Euclidean hit density through musically useful pulse counts.
+pub fn cycle_euclidean(mut t: Track) {
+    let len = clamp_u8(t.length, 1, 32)
+    let next_p: u8 = if t.euclid_pulses == 0 {
+        if len >= 8 { 3 } else { 1 }
+    } else if t.euclid_pulses < 5 && 5 <= len {
+        5
+    } else if t.euclid_pulses < 7 && 7 <= len {
+        7
+    } else if t.euclid_pulses < 9 && 9 <= len {
+        9
+    } else if t.euclid_pulses < 11 && 11 <= len {
+        11
+    } else {
+        0
+    }
+    apply_euclidean(mut t, next_p, t.euclid_rot)
+}
+
+/// Adjusts the currently focused parameter on `(track_idx, step_idx)` by `delta`.
+pub fn adjust_param(mut p: Pattern, track_idx: u64, step_idx: u64, focus: ParamFocus, delta: i64) {
+    if track_idx >= NUM_TRACKS || step_idx >= MAX_STEPS { return }
+    let s = p.tracks[track_idx].steps[step_idx]
+    match focus {
+        .StepPitch => {
+            let nv = clamp_i64(s.pitch.to_i64() + delta, -24, 24).to_i8()
+            p.tracks[track_idx].steps[step_idx] = Step { pitch: nv, ..s }
+        },
+        .StepDecay => {
+            let nv = clamp_i64(s.decay.to_i64() + delta * 5, -50, 50).to_i8()
+            p.tracks[track_idx].steps[step_idx] = Step { decay: nv, ..s }
+        },
+        .StepProb => {
+            let nv = clamp_i64(s.probability.to_i64() + delta * 5, 0, 100).to_u8()
+            p.tracks[track_idx].steps[step_idx] = Step { probability: nv, ..s }
+        },
+        .StepRatchet => {
+            let nv = clamp_i64(s.ratchet.to_i64() + delta, 1, 4).to_u8()
+            p.tracks[track_idx].steps[step_idx] = Step { ratchet: nv, ..s }
+        },
+        .TrackVol => {
+            p.tracks[track_idx].volume = clamp_i64(p.tracks[track_idx].volume.to_i64() + delta * 4, 0, 100).to_u8()
+        },
+        .TrackTune => {
+            p.tracks[track_idx].tune = clamp_i64(p.tracks[track_idx].tune.to_i64() + delta, -12, 12).to_i8()
+        },
+        .TrackDecay => {
+            p.tracks[track_idx].decay = clamp_i64(p.tracks[track_idx].decay.to_i64() + delta * 4, 10, 100).to_u8()
+        },
+        .TrackTone => {
+            p.tracks[track_idx].tone = clamp_i64(p.tracks[track_idx].tone.to_i64() + delta * 4, 0, 100).to_u8()
+        },
+        .TrackPan => {
+            p.tracks[track_idx].pan = clamp_i64(p.tracks[track_idx].pan.to_i64() + delta * 4, -64, 64).to_i8()
+        },
+    }
+}
+
+/// Bank A: 124 BPM punchy house groove with p-locked sub bass and ghost notes.
+priv fn starter_house_pattern() -> Pattern {
+    let p = Pattern.empty(124, 55)
+    // BD: four-on-the-floor with subtle pickup
+    p.tracks[0].steps[0] = Step.hit(124)
+    p.tracks[0].steps[4] = Step.hit(116)
+    p.tracks[0].steps[8] = Step.hit(124)
+    p.tracks[0].steps[12] = Step.hit(118)
+    p.tracks[0].steps[15] = Step { active: true, velocity: 64, probability: 45 }
+
+    // SD: crisp ghost syncopation
+    p.tracks[1].steps[4] = Step.hit(108)
+    p.tracks[1].steps[12] = Step.hit(114)
+    p.tracks[1].steps[14] = Step { active: true, velocity: 52, decay: -15, probability: 65 }
+
+    // CP: classic 2 and 4 layer
+    p.tracks[2].steps[4] = Step.hit(104)
+    p.tracks[2].steps[12] = Step.hit(112)
+
+    // CH: driving 16th pulse with accents and ratchet fill
+    p.tracks[3].steps[0] = Step.hit(86)
+    p.tracks[3].steps[2] = Step.hit(110)
+    p.tracks[3].steps[4] = Step.hit(78)
+    p.tracks[3].steps[6] = Step.hit(106)
+    p.tracks[3].steps[8] = Step.hit(88)
+    p.tracks[3].steps[10] = Step.hit(110)
+    p.tracks[3].steps[12] = Step.hit(78)
+    p.tracks[3].steps[15] = Step { active: true, velocity: 82, ratchet: 2, probability: 75 }
+
+    // OH: off-beat open hats (choked by CH!)
+    p.tracks[4].steps[2] = Step.hit(96)
+    p.tracks[4].steps[10] = Step.hit(100)
+
+    // LT: warm low tom accent
+    p.tracks[5].steps[11] = Step { active: true, velocity: 88, pitch: -2 }
+    p.tracks[5].steps[14] = Step { active: true, velocity: 74, pitch: 3, probability: 70 }
+
+    // RS: syncopated wooden rim
+    p.tracks[6].steps[3] = Step.hit(76)
+    p.tracks[6].steps[9] = Step { active: true, velocity: 84, pitch: 2 }
+
+    // BS: p-locked minor acid bassline (C, Eb, F, G, Bb)
+    p.tracks[7].steps[0] = Step { active: true, velocity: 112, pitch: 0, decay: 10 }
+    p.tracks[7].steps[3] = Step { active: true, velocity: 96, pitch: 3 }
+    p.tracks[7].steps[6] = Step { active: true, velocity: 100, pitch: 5 }
+    p.tracks[7].steps[10] = Step { active: true, velocity: 108, pitch: 7, decay: 15 }
+    p.tracks[7].steps[13] = Step { active: true, velocity: 92, pitch: 10 }
+    p.tracks[7].steps[15] = Step { active: true, velocity: 86, pitch: 7, decay: -15 }
+    p
+}
+
+/// Bank B: 132 BPM broken electro / breakbeat with ratcheted hats and pitched toms.
+priv fn starter_break_pattern() -> Pattern {
+    let p = Pattern.empty(132, 52)
+    // BD
+    p.tracks[0].steps[0] = Step.hit(126)
+    p.tracks[0].steps[3] = Step.hit(98)
+    p.tracks[0].steps[6] = Step.hit(112)
+    p.tracks[0].steps[10] = Step.hit(122)
+
+    // SD
+    p.tracks[1].steps[4] = Step.hit(122)
+    p.tracks[1].steps[7] = Step { active: true, velocity: 58, decay: -20 }
+    p.tracks[1].steps[12] = Step.hit(124)
+    p.tracks[1].steps[15] = Step { active: true, velocity: 68, ratchet: 2, probability: 80 }
+
+    // CP
+    p.tracks[2].steps[12] = Step.hit(96)
+
+    // CH
+    for i in 0..16u64 {
+        if i % 2 == 0 {
+            p.tracks[3].steps[i] = Step.hit(98)
+        }
+    }
+    p.tracks[3].steps[13] = Step { active: true, velocity: 88, ratchet: 3 }
+
+    // OH
+    p.tracks[4].steps[14] = Step.hit(94)
+
+    // LT
+    p.tracks[5].steps[9] = Step { active: true, velocity: 92, pitch: 5 }
+    p.tracks[5].steps[11] = Step { active: true, velocity: 96, pitch: 0 }
+
+    // RS
+    p.tracks[6].steps[2] = Step.hit(86)
+    p.tracks[6].steps[8] = Step { active: true, velocity: 82, pitch: 5 }
+
+    // BS
+    p.tracks[7].steps[0] = Step { active: true, velocity: 116, pitch: 0, decay: 20 }
+    p.tracks[7].steps[6] = Step { active: true, velocity: 104, pitch: -2 }
+    p.tracks[7].steps[10] = Step { active: true, velocity: 112, pitch: 5 }
+    p.tracks[7].steps[14] = Step { active: true, velocity: 96, pitch: 3, decay: -10 }
+    p
+}
+
+/// Bank C: 118 BPM polyrhythmic showcase (16 / 12 / 7 / 9 step loops!).
+priv fn starter_polyrhythm_pattern() -> Pattern {
+    let p = Pattern.empty(118, 56)
+    // BD: 16 steps
+    p.tracks[0].length = 16
+    p.tracks[0].steps[0] = Step.hit(124)
+    p.tracks[0].steps[4] = Step.hit(110)
+    p.tracks[0].steps[8] = Step.hit(122)
+    p.tracks[0].steps[12] = Step.hit(110)
+
+    // SD: 16 steps
+    p.tracks[1].length = 16
+    p.tracks[1].steps[4] = Step.hit(108)
+    p.tracks[1].steps[12] = Step.hit(112)
+
+    // CP: 12 steps (3 against 4!)
+    p.tracks[2].length = 12
+    apply_euclidean(mut p.tracks[2], 3, 2)
+
+    // CH: 12 steps (Euclidean 7/12)
+    p.tracks[3].length = 12
+    apply_euclidean(mut p.tracks[3], 7, 0)
+
+    // OH: 8 steps
+    p.tracks[4].length = 8
+    p.tracks[4].steps[6] = Step.hit(88)
+
+    // LT: 9 steps
+    p.tracks[5].length = 9
+    p.tracks[5].steps[0] = Step { active: true, velocity: 90, pitch: 0 }
+    p.tracks[5].steps[4] = Step { active: true, velocity: 84, pitch: 5 }
+
+    // RS: 7 steps (Euclidean 3/7!)
+    p.tracks[6].length = 7
+    apply_euclidean(mut p.tracks[6], 3, 1)
+
+    // BS: 9 steps hypnotic polymetric bassline
+    p.tracks[7].length = 9
+    p.tracks[7].steps[0] = Step { active: true, velocity: 110, pitch: 0 }
+    p.tracks[7].steps[2] = Step { active: true, velocity: 94, pitch: 7 }
+    p.tracks[7].steps[5] = Step { active: true, velocity: 100, pitch: 5 }
+    p.tracks[7].steps[7] = Step { active: true, velocity: 92, pitch: 3 }
+    p
+}

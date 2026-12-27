@@ -1,0 +1,135 @@
+namespace takt
+
+test "euclidean tresillo and cinquillo patterns" {
+    // E(3, 8) = [X, ., ., X, ., ., X, .]
+    let m38 = euclidean_mask(3, 8, 0)
+    assert m38[0] && !m38[1] && !m38[2] && m38[3] && !m38[4] && !m38[5] && m38[6] && !m38[7]
+
+    // Rotation right by 1 shifts hits to indices 1, 4, 7.
+    let m38r = euclidean_mask(3, 8, 1)
+    assert !m38r[0] && m38r[1] && !m38r[2] && !m38r[3] && m38r[4] && !m38r[5] && !m38r[6] && m38r[7]
+
+    // E(5, 16) has exactly 5 pulses.
+    let m516 = euclidean_mask(5, 16, 0)
+    let hits: u64 = 0
+    for i in 0..16u64 {
+        if m516[i] { hits += 1 }
+    }
+    assert hits == 5
+}
+
+test "polyrhythmic track active step wraps per track length" {
+    let t7 = Track { kind: .Rim, length: 7 }
+    assert t7.active_step_for(0) == 0
+    assert t7.active_step_for(6) == 6
+    assert t7.active_step_for(7) == 0
+    assert t7.active_step_for(15) == 1
+
+    let t12 = Track { kind: .Clap, length: 12 }
+    assert t12.active_step_for(12) == 0
+    assert t12.active_step_for(15) == 3
+}
+
+test "solo and mute audibility semantics" {
+    let p = Pattern.empty(120, 50)
+    assert p.track_audible(0)
+    assert p.track_audible(1)
+
+    p.tracks[0].muted = true
+    assert !p.track_audible(0)
+    assert p.track_audible(1)
+
+    p.tracks[1].solo = true
+    assert !p.track_audible(0)
+    assert p.track_audible(1)
+    assert !p.track_audible(2)
+
+    // Muted track stays silent even if soloed.
+    p.tracks[1].muted = true
+    assert !p.track_audible(1)
+}
+
+test "step velocity cycling and p-lock clearing" {
+    let s = Step.off()
+    assert !s.has_plock()
+    let s1 = s.cycle_velocity()
+    assert s1.active && s1.velocity == 100
+    let s2 = s1.cycle_velocity()
+    assert s2.velocity == 127
+    let s3 = s2.cycle_velocity()
+    assert s3.velocity == 56
+
+    let locked = Step { active: true, velocity: 100, pitch: 7, decay: -15, probability: 60, ratchet: 3 }
+    assert locked.has_plock()
+    let cleared = locked.clear_plocks()
+    assert cleared.active && cleared.velocity == 100 && !cleared.has_plock()
+}
+
+test "toml project round-trip preserves banks polyrhythms and p-locks" {
+    let orig = Project.starter()
+    orig.active_bank = 2
+    orig.banks[0].tracks[7].steps[2] = Step {
+        active: true,
+        velocity: 91,
+        pitch: -7,
+        decay: 25,
+        probability: 65,
+        ratchet: 3,
+    }
+    // Also test a step past length 16 in a 24-step polyrhythmic track.
+    orig.banks[1].tracks[3].length = 24
+    orig.banks[1].tracks[3].steps[21] = Step {
+        active: true,
+        velocity: 111,
+        pitch: 4,
+        ratchet: 2,
+    }
+
+    let text = encode_project_toml(orig)?
+    let decoded = decode_project_toml(text)?
+    assert decoded.active_bank == orig.active_bank
+    for b in 0..NUM_BANKS {
+        assert decoded.banks[b].bpm == orig.banks[b].bpm
+        assert decoded.banks[b].swing == orig.banks[b].swing
+        for ti in 0..NUM_TRACKS {
+            let wt = orig.banks[b].tracks[ti]
+            let gt = decoded.banks[b].tracks[ti]
+            assert gt.kind == wt.kind
+            assert gt.length == wt.length
+            assert gt.volume == wt.volume
+            assert gt.pan == wt.pan
+            assert gt.tune == wt.tune
+            assert gt.decay == wt.decay
+            assert gt.tone == wt.tone
+            assert gt.muted == wt.muted
+            assert gt.solo == wt.solo
+            for si in 0..MAX_STEPS {
+                assert gt.steps[si] == wt.steps[si]
+            }
+        }
+    }
+}
+
+test "hand-written minimal toml project loads cleanly" {
+    let text = """
+    active_bank = "B"
+
+    [[bank]]
+    name = "B"
+    bpm = 135
+    swing = 60
+
+    [[bank.track]]
+    voice = "BD"
+    length = 8
+    pattern = "X...x..."
+    locks = [{ step = 5, pitch = -5, ratchet = 2 }]
+    """
+    let proj = decode_project_toml(text)?
+    assert proj.active_bank == 1
+    let pat = proj.banks[1]
+    assert pat.bpm == 135 && pat.swing == 60
+    assert pat.tracks[0].length == 8
+    assert pat.tracks[0].steps[0].active && pat.tracks[0].steps[0].velocity == 124
+    assert pat.tracks[0].steps[4].active && pat.tracks[0].steps[4].pitch == -5 && pat.tracks[0].steps[4].ratchet == 2
+}

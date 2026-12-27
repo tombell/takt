@@ -1,0 +1,261 @@
+namespace takt
+
+@derive(Eq, Show)
+pub struct CodecError {
+    pub msg: str
+}
+
+/// Encodes a full `Project` (all 4 banks) into canonical, hand-editable TOML.
+pub fn encode_project_toml(proj: Project) -> str fails { CodecError } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("# takt sequencer project\n")
+    out.push_str("version = 1\n")
+    out.push_str("active_bank = \"")
+    out.push_str(bank_name(proj.active_bank))
+    out.push_str("\"\n")
+
+    for b in 0..NUM_BANKS {
+        out.push_str("\n[[bank]]\n")
+        out.push_str("name = \"")
+        out.push_str(bank_name(b.to_u8()))
+        out.push_str("\"\n")
+        out.push_str("bpm = ")
+        out.push_u64(proj.banks[b].bpm.to_u64())
+        out.push_str("\nswing = ")
+        out.push_u64(proj.banks[b].swing.to_u64())
+        out.push_str("\n")
+
+        for ti in 0..NUM_TRACKS {
+            let len = clamp_u8(proj.banks[b].tracks[ti].length, 1, 32).to_u64()
+            out.push_str("\n[[bank.track]]\n")
+            out.push_str("voice = \"")
+            out.push_str(proj.banks[b].tracks[ti].kind.short_name())
+            out.push_str("\"\n")
+            out.push_str("length = ")
+            out.push_u64(len)
+            out.push_str("\nvolume = ")
+            out.push_u64(proj.banks[b].tracks[ti].volume.to_u64())
+            out.push_str("\npan = ")
+            out.push_i64(proj.banks[b].tracks[ti].pan.to_i64())
+            out.push_str("\ntune = ")
+            out.push_i64(proj.banks[b].tracks[ti].tune.to_i64())
+            out.push_str("\ndecay = ")
+            out.push_u64(proj.banks[b].tracks[ti].decay.to_u64())
+            out.push_str("\ntone = ")
+            out.push_u64(proj.banks[b].tracks[ti].tone.to_u64())
+            if proj.banks[b].tracks[ti].muted { out.push_str("\nmuted = true") }
+            if proj.banks[b].tracks[ti].solo { out.push_str("\nsolo = true") }
+            out.push_str("\npattern = \"")
+            for si in 0..len {
+                let s = proj.banks[b].tracks[ti].steps[si]
+                let ch: u8 = if !s.active {
+                    '.'
+                } else if s.velocity >= 115 {
+                    'X'
+                } else if s.velocity < 75 {
+                    'g'
+                } else {
+                    'x'
+                }
+                out.push_byte(ch)
+            }
+            out.push_str("\"\n")
+
+            let has_detail = for si in 0..MAX_STEPS {
+                if needs_step_detail(proj.banks[b].tracks[ti].steps[si], si < len) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_detail {
+                out.push_str("locks = [\n")
+                for si in 0..MAX_STEPS {
+                    let s = proj.banks[b].tracks[ti].steps[si]
+                    if !needs_step_detail(s, si < len) { continue }
+                    out.push_str("  { step = ")
+                    out.push_u64(si + 1)
+                    if s.active {
+                        out.push_str(", vel = ")
+                        out.push_u64(s.velocity.to_u64())
+                    }
+                    if s.pitch != 0 {
+                        out.push_str(", pitch = ")
+                        out.push_i64(s.pitch.to_i64())
+                    }
+                    if s.decay != 0 {
+                        out.push_str(", decay = ")
+                        out.push_i64(s.decay.to_i64())
+                    }
+                    if s.probability != 100 {
+                        out.push_str(", prob = ")
+                        out.push_u64(s.probability.to_u64())
+                    }
+                    if s.ratchet != 1 {
+                        out.push_str(", ratchet = ")
+                        out.push_u64(s.ratchet.to_u64())
+                    }
+                    out.push_str(" },\n")
+                }
+                out.push_str("]\n")
+            }
+        }
+    }
+
+    let raw = try { out.to_str()? } catch { std.Malformed { .. } => fail CodecError { msg: "invalid UTF-8 while encoding TOML" } }
+    // Validate our generated TOML through pkg/toml so invalid output is never written.
+    try {
+        toml.check(raw)?
+    } catch {
+        toml.Error { line, msg, .. } => fail CodecError { msg: "generated TOML failed check at line $line: $msg" }
+    }
+    raw
+}
+
+priv fn canonical_vel_for_glyph(vel: u8) -> u8 {
+    if vel >= 115 { 124 } else if vel < 75 { 56 } else { 100 }
+}
+
+priv fn needs_step_detail(s: Step, in_len: bool) -> bool {
+    if !in_len {
+        return s.active || s.has_plock()
+    }
+    if s.has_plock() { return true }
+    if s.active && s.velocity != canonical_vel_for_glyph(s.velocity) { return true }
+    false
+}
+
+/// Decodes a `Project` from TOML text. Missing banks default to empty patterns.
+pub fn decode_project_toml(text: str) -> Project fails { CodecError } {
+    let doc = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail CodecError { msg: "TOML parse error at $line:$col: $msg" }
+    }
+
+    let proj = Project {
+        active_bank: 0,
+        banks: [
+            Pattern.empty(124, 50),
+            Pattern.empty(124, 50),
+            Pattern.empty(124, 50),
+            Pattern.empty(124, 50),
+        ],
+    }
+
+    if doc.get_str("active_bank") is .Some(ab) {
+        if bank_from_name(ab) is .Some(bi) {
+            proj.active_bank = bi
+        }
+    }
+
+    let .Some(bank_items) = doc.get_array("bank") else {
+        fail CodecError { msg: "missing [[bank]] sections" }
+    }
+
+    let n_banks = bank_items.len()
+    for bi in 0..n_banks {
+        let bv = bank_items[bi].clone()
+        let slot: u64 = if bv.get_str("name") is .Some(nm) {
+            match bank_from_name(nm) {
+                .Some(idx) => idx.to_u64(),
+                .None => bi,
+            }
+        } else {
+            bi
+        }
+        if slot >= NUM_BANKS { continue }
+
+        let bpm_i = bv.get_int("bpm") ?? 124
+        let swing_i = bv.get_int("swing") ?? 50
+        let pat = Pattern.empty(
+            clamp_i64(bpm_i, MIN_BPM.to_i64(), MAX_BPM.to_i64()).to_u16(),
+            clamp_i64(swing_i, MIN_SWING.to_i64(), MAX_SWING.to_i64()).to_u8(),
+        )
+
+        if bv.get_array("track") is .Some(track_items) {
+            let n_tr = track_items.len()
+            for ti in 0..n_tr {
+                let tv = track_items[ti].clone()
+                let kind = if tv.get_str("voice") is .Some(vn) {
+                    match VoiceKind.from_name(vn) {
+                        .Some(k) => k,
+                        .None => VoiceKind.from_index(ti),
+                    }
+                } else {
+                    VoiceKind.from_index(ti)
+                }
+                let tr_idx = kind.to_index()
+                if tr_idx >= NUM_TRACKS { continue }
+                let tr = Track.default_for(kind)
+                if tv.get_int("length") is .Some(v) { tr.length = clamp_i64(v, 1, 32).to_u8() }
+                if tv.get_int("volume") is .Some(v) { tr.volume = clamp_i64(v, 0, 100).to_u8() }
+                if tv.get_int("pan") is .Some(v) { tr.pan = clamp_i64(v, -64, 64).to_i8() }
+                if tv.get_int("tune") is .Some(v) { tr.tune = clamp_i64(v, -12, 12).to_i8() }
+                if tv.get_int("decay") is .Some(v) { tr.decay = clamp_i64(v, 10, 100).to_u8() }
+                if tv.get_int("tone") is .Some(v) { tr.tone = clamp_i64(v, 0, 100).to_u8() }
+                if tv.get_bool("muted") is .Some(v) { tr.muted = v }
+                if tv.get_bool("solo") is .Some(v) { tr.solo = v }
+
+                if tv.get_str("pattern") is .Some(pstr) {
+                    let pb: [u8] = pstr
+                    let plen = if pb.len() > MAX_STEPS { MAX_STEPS } else { pb.len() }
+                    for si in 0..plen {
+                        let ch = pb[si]
+                        if ch == 'X' {
+                            tr.steps[si] = Step.hit(124)
+                        } else if ch == 'x' {
+                            tr.steps[si] = Step.hit(100)
+                        } else if ch == 'g' || ch == 'o' {
+                            tr.steps[si] = Step.hit(56)
+                        } else {
+                            tr.steps[si] = Step.off()
+                        }
+                    }
+                }
+
+                if tv.get_array("locks") is .Some(locks) {
+                    for li in 0..locks.len() {
+                        let lv = locks[li].clone()
+                        let .Some(step1) = lv.get_int("step") else { continue }
+                        if step1 < 1 || step1 > MAX_STEPS.to_i64() { continue }
+                        let si = (step1 - 1).to_u64()
+                        let cur = tr.steps[si]
+                        let active = cur.active
+                        let velocity = cur.velocity
+                        if lv.get_int("vel") is .Some(v) {
+                            let cv = clamp_i64(v, 0, 127).to_u8()
+                            if cv > 0 {
+                                active = true
+                                velocity = cv
+                            }
+                        }
+                        let pitch = match lv.get_int("pitch") {
+                            .Some(v) => clamp_i64(v, -24, 24).to_i8(),
+                            .None => cur.pitch,
+                        }
+                        let decay = match lv.get_int("decay") {
+                            .Some(v) => clamp_i64(v, -50, 50).to_i8(),
+                            .None => cur.decay,
+                        }
+                        let probability = match lv.get_int("prob") {
+                            .Some(v) => clamp_i64(v, 0, 100).to_u8(),
+                            .None => cur.probability,
+                        }
+                        let ratchet = match lv.get_int("ratchet") {
+                            .Some(v) => clamp_i64(v, 1, 4).to_u8(),
+                            .None => cur.ratchet,
+                        }
+                        tr.steps[si] = Step { active, velocity, pitch, decay, probability, ratchet }
+                    }
+                }
+
+                pat.tracks[tr_idx] = tr
+            }
+        }
+
+        proj.banks[slot] = pat
+    }
+
+    proj
+}

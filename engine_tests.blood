@@ -1,0 +1,143 @@
+namespace takt
+
+@budget(max_heap_allocs: 0)
+priv fn engine_zero_alloc_check(mut e: SequencerEngine, mut buf: [f32]) {
+    e.render_block(mut buf)
+}
+
+test "swing step pairs sum exactly to eighth note without drift" {
+    for bpm in [60u16, 120u16, 124u16, 140u16, 174u16] {
+        for swing in [50u8, 56u8, 62u8, 66u8, 75u8] {
+            let even = step_duration_samples(bpm, swing, 0)
+            let odd = step_duration_samples(bpm, swing, 1)
+            let expected_pair = (30u64 * SAMPLE_RATE.to_u64()) / bpm.to_u64()
+            assert even + odd == expected_pair
+            if swing > 50 {
+                assert even > odd
+            } else {
+                assert odd >= even && odd - even <= 1
+            }
+        }
+    }
+}
+
+test "engine advances steps triggers ratchets and allocates zero heap memory" {
+    let pat = Project.starter().banks[0]
+    let eng = SequencerEngine.new(pat, 12345)
+    eng.set_playing(true)
+    let buf: [f32; 512] = [0.0; 512]
+
+    // Warm up then verify zero heap allocations across 2 full bars (~170 blocks).
+    let before = std.perf.heap_allocs()
+    for _ in 0..170u64 {
+        engine_zero_alloc_check(mut eng, mut buf)
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert eng.global_step >= 8
+    assert eng.mixer.peak_l > 0.0 || eng.mixer.peak_r > 0.0
+}
+
+test "probability zero never triggers and probability 100 always triggers" {
+    let p_zero = Pattern.empty(120, 50)
+    p_zero.tracks[0].steps[0] = Step { active: true, velocity: 120, probability: 0 }
+    let eng0 = SequencerEngine.new(p_zero, 77)
+    eng0.set_playing(true)
+    let buf0: [f32; 512] = [0.0; 512]
+    eng0.render_block(mut buf0)
+    let peak0 = 0.0f64
+    for i in 0..512u64 {
+        let a = std.f64.abs(buf0[i].to_f64())
+        if a > peak0 { peak0 = a }
+    }
+    assert peak0 == 0.0
+
+    let p_full = Pattern.empty(120, 50)
+    p_full.tracks[0].steps[0] = Step { active: true, velocity: 120, probability: 100 }
+    let eng1 = SequencerEngine.new(p_full, 77)
+    eng1.set_playing(true)
+    let buf1: [f32; 512] = [0.0; 512]
+    eng1.render_block(mut buf1)
+    let peak1 = 0.0f64
+    for i in 0..512u64 {
+        let a = std.f64.abs(buf1[i].to_f64())
+        if a > peak1 { peak1 = a }
+    }
+    assert peak1 > 0.1
+}
+
+test "offline flac bounce produces valid lossless stereo stream" {
+    let pat = Project.starter().banks[0]
+    let bytes = bounce_pattern_flac(pat, 1, 9001)?
+    assert bytes.len() > 1000
+
+    let info = flac.probe(bytes.view_of())?
+    assert info.format.sample_rate == SAMPLE_RATE
+    assert info.format.channels == 2
+    assert info.format.bits_per_sample == 16
+    assert info.samples_per_channel > SAMPLE_RATE.to_u64()
+
+    let decoded = flac.decode(bytes.view_of(), 8_000_000)?
+    assert decoded.pcm_le.len() == info.samples_per_channel * 4
+}
+
+test "audio worker drains commands under AudioOut.Null without hardware" {
+    provide { AudioOut.Null, std.tasks.Tasks = std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let wch = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wch)
+        let waker = wch.waker()
+
+        let ch = std.sync.Channel.new<AudioCmd>(16)
+        let sink = ch.sink()
+        let ui_ch = std.sync.Channel.new<UiMsg>(16)
+        let ui_sink = ui_ch.sink()
+        let transport = std.sync.Shared.new_atomic<u64>(0)
+        let meters = std.sync.Shared.new_atomic<u64>(0)
+        let scope_s = std.sync.Shared.new_mutex<ScopeSnapshot>(ScopeSnapshot {})
+        let ready = std.sync.Shared.new_atomic<u64>(0)
+
+        let pat = Project.starter().banks[0]
+        let got_tick: Option<UiMsg> = .None
+        scope {
+            let t_worker = fork {
+                let uis = ui_sink.share()
+                let ts = transport.share()
+                let ms = meters.share()
+                let ss = scope_s.share()
+                let rs = ready.share()
+                run_audio_worker(
+                    pat,
+                    ch,
+                    move uis,
+                    move ts,
+                    move ms,
+                    move ss,
+                    move rs,
+                    waker,
+                )
+            }
+            let _ = sink.send(AudioCmd.SetPlaying { playing: true })
+            let _ = sink.send(AudioCmd.PreviewTrack { track: 0 })
+            // Wait deterministically on the worker's startup UI wake event (no sleep!).
+            got_tick = try {
+                .Some(ui_ch.recv()?)
+            } catch {
+                std.sync.ChannelClosed { .. } => .None,
+            }
+            let _ = sink.send(AudioCmd.Stop)
+            std.sync.Sink.release(move sink)
+            std.tasks.Task.join_ok(move t_worker)
+        }
+
+        let ready_val = atomic_load(ready)
+        std.sync.Sink.release(move ui_sink)
+        std.sync.Channel.release(move ui_ch)
+        std.sync.Channel.release(move ch)
+        std.sync.Shared.release_atomic(move transport)
+        std.sync.Shared.release_atomic(move meters)
+        std.sync.Shared.release_mutex(move scope_s)
+        std.sync.Shared.release_atomic(move ready)
+        assert got_tick == .Some(UiMsg.AudioTick)
+        assert ready_val == 1
+    }
+}

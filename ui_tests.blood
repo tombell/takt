@@ -1,0 +1,105 @@
+namespace takt
+
+test "tui layout passes full frame and focus audit at 80x24 and 116x32" {
+    let s = AppState.new(Project.starter(), "groove.toml")
+    s.playing = true
+    s.display_step = 4
+    s.peak_l = 620
+    s.peak_r = 540
+    s.audio_status = 1
+
+    // 80x24 standard terminal
+    let app80 = tui.TestApp.new<UiMsg>(80, 24)
+    let bytes80 = app80.draw { mut v => draw_app(s, mut v) }
+    assert bytes80 > 0
+    let issues80 = tui.audit_frame(app80.rt.view.decl, app80.rt.laid, app80.rt.grid)
+    assert issues80.len() == 0
+    let fissues80 = tui.audit_focus(app80.rt)
+    assert fissues80.len() == 0
+    assert app80.contains("TAKT")
+    assert app80.contains("124 BPM")
+    assert app80.contains("BD")
+    assert app80.contains("BS")
+
+    // 116x32 wide terminal
+    let app116 = tui.TestApp.new<UiMsg>(116, 32)
+    let bytes116 = app116.draw { mut v => draw_app(s, mut v) }
+    assert bytes116 > 0
+    let issues116 = tui.audit_frame(app116.rt.view.decl, app116.rt.laid, app116.rt.grid)
+    assert issues116.len() == 0
+    let fissues116 = tui.audit_focus(app116.rt)
+    assert fissues116.len() == 0
+}
+
+test "tui help overlay passes layout audit and closes on escape" {
+    let s = AppState.new(Project.starter(), "takt.toml")
+    let act1 = handle_key_event(mut s, terminal.Event.Key { code: '?', mods: 0, kind: terminal.KEY_PRESS })
+    assert act1 == tui.Action.Redraw
+    assert s.show_help
+
+    let app = tui.TestApp.new<UiMsg>(90, 26)
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+    let issues = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert issues.len() == 0
+    assert app.contains("TAKT · CONTROLS")
+
+    let act2 = handle_key_event(mut s, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS })
+    assert act2 == tui.Action.Redraw
+    assert !s.show_help
+}
+
+test "keyboard controls edit steps polyrhythms p-locks banks and transport" {
+    let s = AppState.new(Project.starter(), "takt.toml")
+    // Move right to step 1 on Kick and toggle it on
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: 'l', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.cursor_step == 1
+    assert !s.active_pattern().tracks[0].steps[1].active
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: 'x', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.active_pattern().tracks[0].steps[1].active
+
+    // Apply pitch p-lock (+1) and ratchet (2x)
+    assert s.param_focus == ParamFocus.StepPitch
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: '+', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.active_pattern().tracks[0].steps[1].pitch == 1
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: 'r', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.active_pattern().tracks[0].steps[1].ratchet == 2
+
+    // Adjust track length for polyrhythm (< shrinks from 16 to 15)
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: '<', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.active_pattern().tracks[0].length == 15
+
+    // Switch to Bank C (Polyrhythm bank) and verify 7-step Rim track
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: 'C', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.project.active_bank == 2
+    assert s.active_pattern().tracks[6].length == 7
+
+    // Toggle playback emits SetPlaying command
+    s.pending_cmds.clear()
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: ' ', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.playing
+    assert s.pending_cmds.len() == 1
+}
+
+test "mouse click on step pad toggles step via tui hit testing" {
+    let s = AppState.new(Project.starter(), "takt.toml")
+    let app = tui.TestApp.new<UiMsg>(90, 26)
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+
+    // Find pad p_1 inside trk_0 and click its center
+    let pad_id = tui.Id.root().child("root").child("trk_0").child("p_1")
+    let .Some(rect) = app.rt.node_rect(pad_id) else {
+        assert false
+        return
+    }
+    let .Some(msg_ix) = app.click(rect.x, rect.y) else {
+        assert false
+        return
+    }
+    let .Some(msg) = app.rt.msg_at(msg_ix) else {
+        assert false
+        return
+    }
+    assert msg == UiMsg.ClickStep { track: 0, step: 1 }
+    let _ = handle_ui_msg(mut s, move msg)
+    assert s.active_pattern().tracks[0].steps[1].active
+}

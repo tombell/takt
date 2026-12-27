@@ -1,0 +1,64 @@
+namespace takt
+
+@derive(Eq, Show)
+pub struct BounceError {
+    pub msg: str
+}
+
+/// Converts a normalized `f32` sample (`-1.0..=1.0`) to a signed 16-bit PCM integer.
+priv fn f32_to_i16(sample: f32) -> i16 {
+    let clamped = std.f64.clamp(sample.to_f64(), -1.0, 1.0)
+    let scaled = std.f64.round(clamped * 32767.0)
+    scaled.to_i16()
+}
+
+/// Renders `bars` bars (16 steps per bar) of `pattern` plus a natural decay tail into lossless
+/// 16-bit 44.1 kHz stereo FLAC bytes.
+pub fn bounce_pattern_flac(pattern: Pattern, bars: u64, seed: u64) -> Vec<u8> fails { BounceError } {
+    let safe_bars = if bars == 0 { 1u64 } else if bars > 64 { 64u64 } else { bars }
+    let total_steps = safe_bars * 16u64
+
+    let play_frames: u64 = 0
+    for si in 0..total_steps {
+        play_frames = play_frames + step_duration_samples(pattern.bpm, pattern.swing, si)
+    }
+    // Add 0.45s tail so final kick/cymbal/bass decays cleanly.
+    let tail_frames: u64 = (SAMPLE_RATE.to_u64() * 45) / 100
+    let total_frames = play_frames + tail_frames
+
+    let eng = SequencerEngine.new(pattern, seed)
+    eng.set_playing(true)
+
+    let pcm = std.bytes.Bytes.with_capacity(total_frames * 4)
+    let block: [f32; 512] = [0.0; 512]
+    let done: u64 = 0
+
+    while done < total_frames {
+        // Stop triggering new steps once we reach the decay tail.
+        if done >= play_frames && eng.playing {
+            eng.set_playing(false)
+        }
+        let rem = total_frames - done
+        let frames = if rem > AUDIO_BLOCK_FRAMES { AUDIO_BLOCK_FRAMES } else { rem }
+        // Don't cross play_frames boundary inside a single render block so no extra step fires.
+        if eng.playing && done < play_frames && done + frames > play_frames {
+            frames = play_frames - done
+        }
+
+        eng.render_block(mut block[0..frames * 2])
+        for fi in 0..frames {
+            let l16 = f32_to_i16(block[fi * 2]).to_u16()
+            let r16 = f32_to_i16(block[fi * 2 + 1]).to_u16()
+            pcm.push_u16_le(l16)
+            pcm.push_u16_le(r16)
+        }
+        done = done + frames
+    }
+
+    let fmt = flac.Format { sample_rate: SAMPLE_RATE, channels: 2, bits_per_sample: 16 }
+    try {
+        flac.encode(fmt, pcm.view_of())?
+    } catch {
+        err => fail BounceError { msg: "FLAC encoding failed: $err" }
+    }
+}
