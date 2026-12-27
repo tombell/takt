@@ -413,13 +413,13 @@ priv fn c_row_alt() -> tui.Color { tui.Color.hex(0x171A20) }
 priv fn c_row_sel() -> tui.Color { tui.Color.hex(0x1E222B) }
 priv fn c_raised() -> tui.Color { tui.Color.hex(0x1B1E26) }
 priv fn c_sunken() -> tui.Color { tui.Color.hex(0x0E1014) }
-priv fn c_pad() -> tui.Color { tui.Color.hex(0x1E212A) }
-priv fn c_pad_beat() -> tui.Color { tui.Color.hex(0x232732) }
-priv fn c_pad_cursor() -> tui.Color { tui.Color.hex(0x2E3545) }
+priv fn c_pad() -> tui.Color { tui.Color.hex(0x262B36) }
+priv fn c_pad_beat() -> tui.Color { tui.Color.hex(0x303642) }
+priv fn c_pad_cursor() -> tui.Color { tui.Color.hex(0x485467) }
 priv fn c_border() -> tui.Color { tui.Color.hex(0x2D323E) }
 priv fn c_ink() -> tui.Color { tui.Color.hex(0xEAE7DF) }
 priv fn c_muted() -> tui.Color { tui.Color.hex(0x7E8594) }
-priv fn c_dim() -> tui.Color { tui.Color.hex(0x474E5D) }
+priv fn c_dim() -> tui.Color { tui.Color.hex(0x606A7D) }
 priv fn c_amber() -> tui.Color { tui.Color.hex(0xF59E0B) }
 priv fn c_ochre() -> tui.Color { tui.Color.hex(0xB47B2B) }
 priv fn c_red() -> tui.Color { tui.Color.hex(0xEF4444) }
@@ -449,422 +449,467 @@ priv fn fmt_pan(pan: i8) -> str {
     }
 }
 
-priv fn scope_bar_str(snap: sequencer.ScopeSnapshot, width: u64) -> str {
-    let w = if width > synth.SCOPE_SAMPLES { synth.SCOPE_SAMPLES } else { width }
-    let out = std.text.with_capacity(w * 3)
-    for i in 0..w {
-        let idx = (snap.pos + i) % synth.SCOPE_SAMPLES
-        let a = std.f64.abs(snap.samples[idx].to_f64())
-        let level = std.f64.clamp(a * 9.0, 0.0, 7.0).to_u64()
-        let glyph = match level {
-            0 => "▁",
-            1 => "▂",
-            2 => "▃",
-            3 => "▄",
-            4 => "▅",
-            5 => "▆",
-            6 => "▇",
-            _ => "█",
-        }
-        out.push(glyph)
+@derive(Copy)
+priv struct Layout {
+    cols: u16
+    transport: u16
+    pad_w: u16
+    pad_h: u16
+    margin: u16
+    gap: u16
+    beat_gap: u16
+    rules: u16
+    scope_h: u16
+    left: u16
+    right: u16
+}
+
+/// Requires at least 66 × 22. Width and height scale independently.
+priv fn layout(cols: u16, rows: u16) -> Layout {
+    // Two margins, 13 track columns, and either 15 gaps or just three beat gaps.
+    let gap: u16 = if cols >= 78 { 1 } else { 0 }
+    let available = cols - 18 - gap * 12
+    let pad_w = std.num.min(available / 16, 8u16)
+    let spare = available - pad_w * 16
+    let extra = std.num.min(spare / 3, 2u16)
+    let pad_h: u16 = if rows >= 32 { 2 } else { 1 }
+    let transport: u16 = if cols >= 96 && rows >= 34 { 3 } else { 1 }
+    let rules = std.num.min(rows - 21, 3u16)
+    // One ruler, six inspector rows and two footer rows.
+    let scope_h = std.num.min(rows - transport - rules - 8 * pad_h - 9, 9u16)
+    let left = (cols - 3) / 2
+    Layout {
+        cols, transport, pad_w, pad_h, gap, rules, scope_h, left,
+        right: cols - 3 - left,
+        beat_gap: 1 + extra,
+        margin: 1 + (spare - extra * 3) / 2,
     }
+}
+
+pub fn draw_app(s: AppState, mut v: tui.View<UiMsg>) {
+    let cols = v.width()
+    let rows = v.height()
+    v.col_keyed("root", width: .Fill, height: .Fill, background: c_bg()) { v =>
+        if cols < 66 || rows < 22 {
+            v.text("TAKT · Resize to 66×22", width: .Fill, align: .Center, foreground: c_amber(), bold: true)
+            return
+        }
+        let l = layout(cols, rows)
+        draw_transport(s, l, mut v)
+        if l.rules == 3 { v.divider(foreground: c_border(), border: .Thick) }
+        draw_grid(s, l, mut v)
+        if l.rules >= 2 { v.divider(foreground: c_border(), border: .Thick) }
+        v.spacer(.Fill, .Fill)
+        draw_output(s, l, mut v)
+        v.spacer(.Fill, .Fill)
+        v.divider(foreground: c_border(), border: .Thick)
+        draw_controls(s, l, mut v)
+        draw_footer(s, l, mut v)
+        if s.show_help { draw_help(mut v) }
+    }
+}
+
+// Each digit occupies three columns by six half-blocks.
+priv fn tempo_line(bpm: u16, y: u64) -> str {
+    let digits = [
+        ["█▀█", "█ █", "█▄█"], ["▄█ ", " █ ", "▄█▄"],
+        ["▀▀█", "█▀▀", "█▄▄"], ["▀▀█", " ▀█", "▄▄█"],
+        ["█ █", "▀▀█", "  █"], ["█▀▀", "▀▀█", "▄▄█"],
+        ["█▀▀", "█▀█", "█▄█"], ["▀▀█", "  █", "  █"],
+        ["█▀█", "█▀█", "█▄█"], ["█▀█", "▀▀█", "▄▄█"],
+    ]
+    let n = bpm.to_u64()
+    let hundreds = if n >= 100 { digits[n / 100][y] } else { "   " }
+    "$hundreds ${digits[n / 10 % 10][y]} ${digits[n % 10][y]}"
+}
+
+priv fn transport_button(
+    mut v: tui.View<UiMsg>, key: str, label: str, width: u16, height: u16,
+    bg: tui.Color, fg: tui.Color, msg: UiMsg,
+) {
+    v.col_keyed(key, width: .fixed(width), height: .fixed(height), background: bg, justify: .Center) { v =>
+        v.text(label, width: .Fill, align: .Center, foreground: fg, bold: true)
+    }
+    v.on_click(msg)
+}
+
+priv fn draw_transport(s: AppState, l: Layout, mut v: tui.View<UiMsg>) {
+    let pat = s.active_pattern()
+    let big = l.transport == 3
+    let tight = l.cols < 78
+    v.row_keyed("transport", width: .Fill, height: .fixed(l.transport), gap: 1, background: c_raised(), padding: .x(1), align: .Center) { v =>
+        v.text("TAKT", foreground: c_amber(), bold: true)
+        transport_button(mut v, "play_btn", if s.playing { "▶ PLAY" } else { "■ STOP" },
+            if big { 10 } else { 8 }, l.transport,
+            if s.playing { c_amber() } else { c_pad_beat() },
+            if s.playing { c_dark_ink() } else { c_ink() }, .TogglePlay)
+
+        if big {
+            v.col(width: .fixed(11), height: .fixed(3)) { v =>
+                for y in 0..3u64 {
+                    v.text(tempo_line(pat.bpm, y), foreground: c_ink(), bold: true)
+                }
+            }
+            v.text("BPM", foreground: c_muted(), bold: true)
+        } else {
+            v.text("${pad3_u(pat.bpm.to_u64())} BPM", foreground: c_ink(), bold: true)
+        }
+        v.text("SWG ${pat.swing}%", foreground: c_muted())
+        for b in 0..pattern.NUM_BANKS {
+            let active = s.active_bank_idx() == b
+            transport_button(mut v, "bank_$b", pattern.bank_name(b.to_u8()),
+                if big { 5 } else if tight { 2 } else { 3 }, l.transport,
+                if active { c_amber() } else { c_pad() },
+                if active { c_dark_ink() } else { c_ink() }, .SelectBank { bank: b.to_u8() })
+        }
+        transport_button(mut v, "page_btn", if s.page == 0 { "P1" } else { "P2" }, 4, l.transport,
+            if s.page == 1 { c_cyan() } else { c_pad() },
+            if s.page == 1 { c_dark_ink() } else { c_ink() }, .TogglePage)
+        v.spacer(.Fill, .fixed(1))
+        let bar = pad2(s.display_step / 16 + 1)
+        v.text(if tight { "B$bar" } else { "BAR $bar" }, foreground: c_muted())
+        v.text("${pad2(s.display_step % 16 + 1)}/16", foreground: if s.playing { c_amber() } else { c_ink() }, bold: true)
+        let (label, color) = match s.audio_status {
+            1 => ("LIVE", c_green()),
+            2 => ("SIM", c_ochre()),
+            _ => ("AUDIO", c_muted()),
+        }
+        v.text(label, foreground: color, bold: true)
+    }
+}
+
+priv fn pad_gap(mut v: tui.View<UiMsg>, l: Layout, column: u64) {
+    let gap = if column % 4 == 0 { l.beat_gap } else { l.gap }
+    if column > 0 && gap > 0 { v.spacer(.fixed(gap), .fixed(1)) }
+}
+
+priv fn draw_grid(s: AppState, l: Layout, mut v: tui.View<UiMsg>) {
+    let pat = s.active_pattern()
+    let base = s.page.to_u64() * pattern.PAGE_STEPS
+    v.row(width: .Fill, height: .fixed(1)) { v =>
+        v.spacer(.fixed(l.margin), .fixed(1))
+        v.text("TRK   M S LN ", foreground: c_muted(), bold: true, width: .fixed(13))
+        for col in 0..pattern.PAGE_STEPS {
+            pad_gap(mut v, l, col)
+            let si = base + col
+            let head = col % 4 == 0
+            let play = s.playing && s.display_step % 16 == col && (s.page == 0 || s.display_step % 32 == si)
+            let number = pad2(si + 1)
+            v.text(if play { "▾$number" } else { number }, width: .fixed(l.pad_w),
+                align: if l.gap == 0 { .End } else { .Center },
+                foreground: if play { c_dark_ink() } else if head { c_ink() } else { c_muted() },
+                background: if play { c_amber() } else { c_bg() }, bold: play || head)
+        }
+    }
+    for ti in 0..pattern.NUM_TRACKS {
+        let selected = ti == s.cursor_track
+        let audible = pat.track_audible(ti)
+        let row_bg = if selected { c_row_sel() } else if ti % 2 == 1 { c_row_alt() } else { c_bg() }
+        let tr: view pattern.Track = pat.tracks[ti]
+        let play_step = tr.active_step_for(s.display_step)
+        v.row_keyed("trk_$ti", width: .Fill, height: .fixed(l.pad_h), background: row_bg) { v =>
+            v.spacer(.fixed(l.margin), .fixed(1))
+            let marker = if selected { "▸" } else { " " }
+            let label_fg = if !audible { c_dim() } else if selected { c_amber() } else { c_ink() }
+            v.box_keyed("sel", width: .fixed(6), height: .Fill) { v =>
+                v.text("$marker${ti + 1} ${tr.kind.short_name()} ", foreground: label_fg, bold: true)
+            }
+            v.on_click(UiMsg.SelectTrack { track: ti.to_u8() })
+            v.box_keyed("mute", width: .fixed(2), height: .Fill) { v =>
+                v.text(if tr.muted { "M" } else { "·" }, foreground: if tr.muted { c_red() } else { c_dim() }, bold: tr.muted)
+            }
+            v.on_click(UiMsg.ToggleMute { track: ti.to_u8() })
+            v.box_keyed("solo", width: .fixed(2), height: .Fill) { v =>
+                v.text(if tr.solo { "S" } else { "·" }, foreground: if tr.solo { c_amber() } else { c_dim() }, bold: tr.solo)
+            }
+            v.on_click(UiMsg.ToggleSolo { track: ti.to_u8() })
+            v.text(pad2(tr.length.to_u64()), width: .fixed(3), foreground: if tr.length != 16 { c_cyan() } else { c_muted() })
+
+            for col in 0..pattern.PAGE_STEPS {
+                pad_gap(mut v, l, col)
+                let si = base + col
+                draw_pad(mut v, l, tr.steps[si], ti, si, si < tr.length.to_u64(),
+                    selected && si == s.cursor_step, s.playing && si == play_step, audible)
+            }
+        }
+    }
+}
+
+priv fn repeat_glyph(glyph: str, n: u64) -> str {
+    let out = std.text.with_capacity(glyph.len() * n)
+    for _ in 0..n { out.push(glyph) }
     out
 }
 
-/// Renders the full hardware-inspired TUI beat sequencer frame.
-pub fn draw_app(s: AppState, mut v: tui.View<UiMsg>) {
-    let pat = s.active_pattern()
-    let page_base = s.page.to_u64() * pattern.PAGE_STEPS
-    let bar_num = (s.display_step / 16) + 1
-    let step_in_bar = (s.display_step % 16) + 1
-
-    v.col_keyed("root", width: .Fill, height: .Fill, background: c_bg()) { v =>
-        // 1. Top Transport Bar
-        v.row_keyed("transport", width: .Fill, height: .fixed(1), gap: 1, background: c_raised(), padding: .x(1), align: .Center) { v =>
-            v.text("TAKT", foreground: c_amber(), bold: true)
-
-            let play_bg = if s.playing { c_amber() } else { c_pad_beat() }
-            let play_fg = if s.playing { c_dark_ink() } else { c_ink() }
-            let play_lbl = if s.playing { " ▶ PLAY " } else { " ■ STOP " }
-            v.box_keyed("play_btn", width: .fixed(8), height: .fixed(1), background: play_bg) { v =>
-                v.text(play_lbl, foreground: play_fg, bold: true)
-            }
-            v.on_click(UiMsg.TogglePlay)
-
-            v.rich { v =>
-                v.span("${pat.bpm}", tui.Style { foreground: c_ink(), bold: true })
-                v.span(" BPM  ", tui.Style { foreground: c_muted() })
-                v.span("SWG ", tui.Style { foreground: c_muted() })
-                v.span("${pat.swing}%", tui.Style { foreground: c_ink(), bold: true })
-            }
-
-            v.row(gap: 0) { v =>
-                for b in 0..pattern.NUM_BANKS {
-                    let active_b = s.project.active_bank.to_u64() == b
-                    let bg = if active_b { c_amber() } else { c_pad() }
-                    let fg = if active_b { c_dark_ink() } else { c_muted() }
-                    let bn = pattern.bank_name(b.to_u8())
-                    v.box_keyed("bank_$b", width: .fixed(3), height: .fixed(1), background: bg) { v =>
-                        v.text(" $bn ", foreground: fg, bold: active_b)
-                    }
-                    v.on_click(UiMsg.SelectBank { bank: b.to_u8() })
-                }
-            }
-
-            let p_lbl = if s.page == 0 { " P1 " } else { " P2 " }
-            let p_bg = if s.page == 1 { c_cyan() } else { c_pad() }
-            let p_fg = if s.page == 1 { c_dark_ink() } else { c_muted() }
-            v.box_keyed("page_btn", width: .fixed(4), height: .fixed(1), background: p_bg) { v =>
-                v.text(p_lbl, foreground: p_fg, bold: s.page == 1)
-            }
-            v.on_click(UiMsg.TogglePage)
-
-            v.spacer(.Fill, .fixed(1))
-
-            v.rich { v =>
-                v.span("BAR ${pad2(bar_num)} ", tui.Style { foreground: c_muted() })
-                v.span("${pad2(step_in_bar)}/16", tui.Style { foreground: if s.playing { c_amber() } else { c_ink() }, bold: true })
-            }
-
-            let (aud_lbl, aud_fg) = if s.audio_status == 1 {
-                ("LIVE", c_green())
-            } else if s.audio_status == 2 {
-                ("SIM", c_ochre())
-            } else {
-                ("AUDIO", c_muted())
-            }
-            v.text(aud_lbl, foreground: aud_fg, bold: true)
-        }
-
-        v.divider(foreground: c_border(), border: .Single)
-
-        // 2. Step Sequencer Grid Header
-        v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
-            v.text("TRK   M S LN ", foreground: c_muted(), width: .fixed(13))
-            for g in 0..4u64 {
-                if g > 0 { v.spacer(.fixed(1), .fixed(1)) }
-                for k in 0..4u64 {
-                    let si = page_base + g * 4 + k
-                    let is_beat_head = (si % 4) == 0
-                    let is_play_col = s.playing && (s.display_step % 16) == (si % 16) && (si / 16 == (s.display_step / 16) % 2 || s.page == 0)
-                    let hdr_fg = if is_play_col {
-                        c_amber()
-                    } else if is_beat_head {
-                        c_ink()
-                    } else {
-                        c_dim()
-                    }
-                    let num_txt = if is_play_col { "▾${pad2(si + 1)}" } else { " ${pad2(si + 1)}" }
-                    v.text(num_txt, foreground: hdr_fg, width: .fixed(3), bold: is_play_col || is_beat_head)
-                }
-            }
-        }
-
-        // 3. Eight Drum / Synth Track Rows
-        for ti in 0..pattern.NUM_TRACKS {
-            let is_sel_row = ti == s.cursor_track
-            let audible = pat.track_audible(ti)
-            let row_bg = if is_sel_row {
-                c_row_sel()
-            } else if (ti & 1) == 1 {
-                c_row_alt()
-            } else {
-                c_bg()
-            }
-            let tr_play_step = pat.tracks[ti].active_step_for(s.display_step)
-
-            v.row_keyed("trk_$ti", width: .Fill, height: .fixed(1), background: row_bg, padding: .x(1)) { v =>
-                let lbl_fg = if !audible {
-                    c_dim()
-                } else if is_sel_row {
-                    c_amber()
-                } else {
-                    c_ink()
-                }
-                let marker = if is_sel_row { "▸" } else { " " }
-                v.box_keyed("sel", width: .fixed(6), height: .fixed(1), background: row_bg) { v =>
-                    v.text("$marker${ti + 1} ${pat.tracks[ti].kind.short_name()} ", foreground: lbl_fg, bold: is_sel_row)
-                }
-                v.on_click(UiMsg.SelectTrack { track: ti.to_u8() })
-
-                v.box_keyed("mute", width: .fixed(2), height: .fixed(1), background: row_bg) { v =>
-                    v.text(
-                        if pat.tracks[ti].muted { "M " } else { "· " },
-                        foreground: if pat.tracks[ti].muted { c_red() } else { c_dim() },
-                        bold: pat.tracks[ti].muted,
-                    )
-                }
-                v.on_click(UiMsg.ToggleMute { track: ti.to_u8() })
-
-                v.box_keyed("solo", width: .fixed(2), height: .fixed(1), background: row_bg) { v =>
-                    v.text(
-                        if pat.tracks[ti].solo { "S " } else { "· " },
-                        foreground: if pat.tracks[ti].solo { c_amber() } else { c_dim() },
-                        bold: pat.tracks[ti].solo,
-                    )
-                }
-                v.on_click(UiMsg.ToggleSolo { track: ti.to_u8() })
-
-                let tr_len = pat.tracks[ti].length
-                let len_fg = if tr_len != 16 { c_cyan() } else { c_muted() }
-                v.text("${pad2(tr_len.to_u64())} ", foreground: len_fg, width: .fixed(3), bold: tr_len != 16)
-
-                for g in 0..4u64 {
-                    if g > 0 { v.spacer(.fixed(1), .fixed(1)) }
-                    for k in 0..4u64 {
-                        let si = page_base + g * 4 + k
-                        let in_len = si < tr_len.to_u64()
-                        let st = pat.tracks[ti].steps[si]
-                        let is_cursor = is_sel_row && si == s.cursor_step
-                        let is_play = s.playing && in_len && si == tr_play_step
-
-                        let (pad_bg, pad_fg, glyph, is_bold) = step_cell_visual(
-                            st, in_len, is_cursor, is_play, audible, (g & 1) == 0,
-                        )
-                        v.box_keyed("p_$si", width: .fixed(3), height: .fixed(1), background: pad_bg) { v =>
-                            v.text(glyph, foreground: pad_fg, width: .fixed(3), bold: is_bold)
-                        }
-                        v.on_click(UiMsg.ClickStep { track: ti.to_u8(), step: si.to_u8() })
-                    }
-                }
-            }
-        }
-
-        v.divider(foreground: c_border(), border: .Single)
-
-        // 4. Master Output Meters + Compact Oscilloscope Strip
-        v.col(width: .Fill, padding: .x(1)) { v =>
-            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
-                v.text("OUT L", foreground: c_muted(), width: .fixed(5))
-                v.progress(
-                    permille: s.peak_l,
-                    foreground: if s.peak_l > 860 { c_red() } else { c_amber() },
-                    track_color: c_sunken(),
-                    width: .Fill,
-                )
-                v.text("R", foreground: c_muted(), width: .fixed(1))
-                v.progress(
-                    permille: s.peak_r,
-                    foreground: if s.peak_r > 860 { c_red() } else { c_amber() },
-                    track_color: c_sunken(),
-                    width: .Fill,
-                )
-            }
-            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
-                v.text("SCOPE", foreground: c_muted(), width: .fixed(5))
-                v.text(scope_bar_str(s.scope, 64), foreground: if s.playing { c_cyan() } else { c_dim() }, width: .Fill)
-            }
-        }
-
-        v.divider(foreground: c_border(), border: .Single)
-
-        // 5. Bottom Dual Inspector (Track Sound | Selected Step P-Locks)
-        let sel_st = pat.tracks[s.cursor_track].steps[s.cursor_step]
-        let sel_kind = pat.tracks[s.cursor_track].kind
-        let sel_len = pat.tracks[s.cursor_track].length
-        let sel_euclid = pat.tracks[s.cursor_track].euclid_pulses
-        let sel_vol = pat.tracks[s.cursor_track].volume
-        let sel_pan = pat.tracks[s.cursor_track].pan
-        let sel_tune = pat.tracks[s.cursor_track].tune
-        let sel_dec = pat.tracks[s.cursor_track].decay
-        let sel_ton = pat.tracks[s.cursor_track].tone
-        v.row(width: .Fill, height: .fixed(4), padding: .x(1), gap: 2) { v =>
-            v.col(width: .Fill, height: .fixed(4)) { v =>
-                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
-                    v.text("TRACK ${s.cursor_track + 1} · ${sel_kind.label()}", foreground: c_amber(), bold: true)
-                    v.spacer(.Fill, .fixed(1))
-                    let eu = if sel_euclid > 0 { "E($sel_euclid/$sel_len)" } else { "LEN ${pad2(sel_len.to_u64())}" }
-                    v.text(eu, foreground: if sel_len != 16 || sel_euclid > 0 { c_cyan() } else { c_muted() })
-                }
-                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
-                    draw_param_chip(mut v, "p_vol", "VOL", pad3_u(sel_vol.to_u64()), s.param_focus is .TrackVol, .TrackVol)
-                    draw_param_chip(mut v, "p_pan", "PAN", fmt_pan(sel_pan), s.param_focus is .TrackPan, .TrackPan)
-                    draw_param_chip(mut v, "p_tun", "TUN", fmt_signed(sel_tune.to_i64()), s.param_focus is .TrackTune, .TrackTune)
-                }
-                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
-                    draw_param_chip(mut v, "p_dec", "DEC", pad3_u(sel_dec.to_u64()), s.param_focus is .TrackDecay, .TrackDecay)
-                    draw_param_chip(mut v, "p_ton", "TON", pad3_u(sel_ton.to_u64()), s.param_focus is .TrackTone, .TrackTone)
-                }
-                v.text("</> len · e/E euclid · m/s mute/solo", foreground: c_dim())
-            }
-
-            v.divider(foreground: c_border(), border: .Single, axis: .Vertical)
-
-            v.col(width: .Fill, height: .fixed(4)) { v =>
-                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
-                    let st_state = if !sel_st.active {
-                        "OFF"
-                    } else if sel_st.velocity >= 115 {
-                        "ACC ${sel_st.velocity}"
-                    } else if sel_st.velocity < 75 {
-                        "GHO ${sel_st.velocity}"
-                    } else {
-                        "VEL ${sel_st.velocity}"
-                    }
-                    v.text("STEP ${pad2(s.cursor_step + 1)} · $st_state", foreground: c_ink(), bold: true)
-                    v.spacer(.Fill, .fixed(1))
-                    if sel_st.has_plock() {
-                        v.text("P-LOCK", foreground: c_cyan(), bold: true)
-                    } else {
-                        v.text("CLEAN", foreground: c_dim())
-                    }
-                }
-                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
-                    draw_param_chip(mut v, "p_spit", "PIT", "${fmt_signed(sel_st.pitch.to_i64())}st", s.param_focus is .StepPitch, .StepPitch)
-                    draw_param_chip(mut v, "p_sdec", "DEC", "${fmt_signed(sel_st.decay.to_i64())}%", s.param_focus is .StepDecay, .StepDecay)
-                }
-                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
-                    draw_param_chip(mut v, "p_sprb", "PRB", "${sel_st.probability}%", s.param_focus is .StepProb, .StepProb)
-                    draw_param_chip(mut v, "p_srat", "RAT", "${sel_st.ratchet}x", s.param_focus is .StepRatchet, .StepRatchet)
-                }
-                v.text("f param · +/- val · r ratch · 0 clr", foreground: c_dim())
-            }
-        }
-
-        v.spacer(.Fill, .Fill)
-        v.divider(foreground: c_border(), border: .Single)
-
-        // 6. Status Bar + Keybinding Hints
-        v.row(width: .Fill, height: .fixed(1), background: c_raised(), padding: .x(1), gap: 1) { v =>
-            v.text_untrusted(s.status_msg, foreground: c_ink())
-            v.spacer(.Fill, .fixed(1))
-            let dirty_mark = if s.dirty_save { "*" } else { "" }
-            v.text_untrusted("${s.file_path}$dirty_mark", foreground: c_muted())
-        }
-
-        v.row(width: .Fill, height: .fixed(1), padding: .x(1), gap: 2) { v =>
-            draw_hint(mut v, "Space", "Play")
-            draw_hint(mut v, "x", "Step")
-            draw_hint(mut v, "v", "Vel")
-            draw_hint(mut v, "[/]", "BPM")
-            draw_hint(mut v, "A-D", "Bank")
-            draw_hint(mut v, "w", "Save")
-            draw_hint(mut v, "b", "FLAC")
-            draw_hint(mut v, "?", "Help")
-            draw_hint(mut v, "q", "Quit")
-        }
-
-        if s.show_help {
-            v.overlay(
-                "help_modal",
-                width: .fixed(58),
-                height: .fixed(17),
-                background: c_raised(),
-                border: .Rounded,
-                border_color: c_amber(),
-                padding: .xy(2, 1),
-                anchor: .Center,
-                backdrop: true,
-                backdrop_alpha: 160,
-            ) { v =>
-                v.text("TAKT · CONTROLS", foreground: c_amber(), bold: true)
-                v.divider(foreground: c_border(), border: .Single)
-                v.text("h/j/k/l or Arrows   Move cursor (or click any pad)", foreground: c_ink())
-                v.text("Space               Play / Stop transport", foreground: c_ink())
-                v.text("x / Enter           Toggle step · v Cycle velocity", foreground: c_ink())
-                v.text("p                   Audition selected drum voice", foreground: c_ink())
-                v.text("1-8 / m / s         Quick mute / Mute / Solo track", foreground: c_ink())
-                v.text("< / >               Track length 1..32 (polyrhythm!)", foreground: c_ink())
-                v.text("Tab                 Switch step page (01-16 / 17-32)", foreground: c_ink())
-                v.text("e / E               Euclidean rhythm / Rotate hits", foreground: c_ink())
-                v.text("f / +/- / r / 0     Select param / Adjust / Ratchet / Reset", foreground: c_ink())
-                v.text("[ / ]  { / }        Tempo ±1 / ±5 BPM · , / . Swing", foreground: c_ink())
-                v.text("A / B / C / D       Switch pattern bank · R Reset bar", foreground: c_ink())
-                v.text("w / b / c           Save TOML / Bounce FLAC / Clear track", foreground: c_ink())
-                v.spacer(.Fill, .Fill)
-                v.text("Press Esc or ? to close", foreground: c_muted())
-            }
-            v.on_backdrop_click(UiMsg.CloseHelp)
-        }
-    }
-}
-
-priv fn step_cell_visual(
-    st: pattern.Step,
-    in_len: bool,
-    is_cursor: bool,
-    is_play: bool,
-    audible: bool,
-    even_group: bool,
-) -> (tui.Color, tui.Color, str, bool) {
-    if !in_len {
-        let bg = if is_cursor { c_pad_cursor() } else { c_sunken() }
-        let fg = if is_cursor { c_muted() } else { c_dim() }
-        let g = if is_cursor { "[·]" } else { "   " }
-        return (bg, fg, g, false)
-    }
-
-    let base_bg = if even_group { c_pad_beat() } else { c_pad() }
-    let plock = st.has_plock()
-
-    if !st.active {
-        let bg = if is_cursor {
-            c_pad_cursor()
-        } else if is_play {
-            c_border()
-        } else {
-            base_bg
-        }
-        let fg = if is_cursor {
-            c_ink()
-        } else if is_play {
-            c_amber()
-        } else {
-            c_dim()
-        }
-        let g = if is_cursor { "[·]" } else if is_play { " ┼ " } else { " · " }
-        return (bg, fg, g, is_cursor || is_play)
-    }
-
-    let core = if plock {
-        if st.velocity >= 115 { "◆" } else { "◈" }
-    } else if st.velocity >= 115 {
-        "█"
-    } else if st.velocity < 75 {
-        "▪"
-    } else {
-        "■"
-    }
-    let glyph = if is_cursor { "[$core]" } else { " $core " }
-
-    if is_play && audible {
-        let bg = if plock { c_cyan() } else { c_amber() }
-        return (bg, c_dark_ink(), glyph, true)
-    }
-
-    let bg = if is_cursor { c_pad_cursor() } else { base_bg }
-    let fg = if !audible {
-        c_dim()
-    } else if plock {
-        c_cyan()
-    } else if st.velocity >= 115 {
-        c_red()
-    } else if st.velocity < 75 {
-        c_ochre()
-    } else {
-        c_amber()
-    }
-    (bg, fg, glyph, is_cursor || st.velocity >= 115 || plock)
-}
-
-priv fn draw_param_chip(
-    mut v: tui.View<UiMsg>,
-    key: str,
-    name: str,
-    val: str,
-    focused: bool,
-    target: pattern.ParamFocus,
+priv fn draw_pad(
+    mut v: tui.View<UiMsg>, l: Layout, st: pattern.Step, ti: u64, si: u64,
+    in_len: bool, cursor: bool, play: bool, audible: bool,
 ) {
-    let bg = if focused { c_amber() } else { c_pad() }
-    let fg_k = if focused { c_dark_ink() } else { c_muted() }
-    let fg_v = if focused { c_dark_ink() } else { c_ink() }
-    v.box_keyed(key, height: .fixed(1), background: bg, padding: .x(1)) { v =>
-        v.rich { v =>
-            v.span("$name ", tui.Style { foreground: fg_k, bold: focused })
-            v.span(val, tui.Style { foreground: fg_v, bold: true })
+    let hit = in_len && st.active
+    let lit = play && audible
+    let color = if !audible { c_dim() }
+        else if st.has_plock() { c_cyan() }
+        else if st.velocity >= 115 { c_red() }
+        else if st.velocity < 75 { c_ochre() }
+        else { c_amber() }
+    let face = if hit { if lit { c_ink() } else { color } }
+        else if lit { tui.Color.hex(0x62421A) }
+        else if cursor { c_pad_cursor() }
+        else if !in_len { c_sunken() }
+        else if si / 4 % 2 == 0 { c_pad_beat() }
+        else { c_pad() }
+    let ink = if hit { c_dark_ink() } else if cursor { c_ink() } else if lit { c_amber() } else { c_dim() }
+    let mark = if !in_len && !cursor { " " }
+        else if !hit { if lit { "┼" } else { "·" } }
+        else if st.has_plock() { if st.velocity >= 115 { "◆" } else { "◈" } }
+        else if st.velocity >= 115 { "█" }
+        else if st.velocity < 75 { "▪" }
+        else { "■" }
+    v.col_keyed("p_$si", width: .fixed(l.pad_w), height: .fixed(l.pad_h), background: c_sunken()) { v =>
+        v.text(if cursor { "[$mark]" } else { mark }, width: .Fill, height: .fixed(1), align: .Center,
+            foreground: ink, background: face, bold: hit || cursor || lit)
+        if l.pad_h == 2 {
+            let fill = if hit { std.num.max(1u64, (l.pad_w.to_u64() * st.velocity.to_u64() + 63) / 127) } else { 0u64 }
+            v.text(repeat_glyph("▀", fill), width: .Fill, height: .fixed(1),
+                foreground: if lit { c_ink() } else { color },
+                background: if lit && !hit { face } else { c_sunken() })
         }
+    }
+    v.on_click(UiMsg.ClickStep { track: ti.to_u8(), step: si.to_u8() })
+}
+
+priv fn draw_output(s: AppState, l: Layout, mut v: tui.View<UiMsg>) {
+    let height = l.scope_h
+    let channel_h = (height - 1) / 2
+    v.row(width: .Fill, height: .fixed(height), padding: .x(1)) { v =>
+        v.col(width: .fixed(l.left), height: .Fill, justify: .SpaceBetween) { v =>
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                v.text("OUTPUT", foreground: c_ink(), bold: true)
+                v.spacer(.Fill, .fixed(1))
+                v.text("STEREO PEAK ", foreground: c_muted())
+            }
+            draw_meter(mut v, "L", s.peak_l, l.left - 3, channel_h)
+            draw_meter(mut v, "R", s.peak_r, l.left - 3, channel_h)
+        }
+        v.divider(foreground: c_border(), border: .Single, axis: .Vertical)
+        v.col_keyed("scope", width: .fixed(l.right), height: .Fill, background: c_sunken()) { v =>
+            let trace = scope_rows(s.scope, l.right.to_u64(), height.to_u64())
+            for row in trace {
+                v.text(row, foreground: if s.playing { c_cyan() } else { c_dim() }, height: .fixed(1))
+            }
+        }
+    }
+}
+
+priv fn draw_meter(mut v: tui.View<UiMsg>, label: str, peak: u16, width: u16, height: u16) {
+    let n = width.to_u64()
+    let lit = (std.num.min(peak, 1000u16).to_u64() * n + 500) / 1000
+    let green = std.num.min(lit, n * 70 / 100)
+    let amber = std.num.min(lit, n * 86 / 100)
+    v.row(width: .Fill, height: .fixed(height)) { v =>
+        v.text(label, width: .fixed(2), foreground: c_ink(), bold: true)
+        v.col(width: .fixed(width), height: .Fill, background: c_sunken()) { v =>
+            for _ in 0..height.to_u64() {
+                v.rich(height: .fixed(1)) { v =>
+                    v.span(repeat_glyph("▮", green), tui.Style { foreground: c_green() })
+                    v.span(repeat_glyph("▮", amber - green), tui.Style { foreground: c_amber() })
+                    v.span(repeat_glyph("▮", lit - amber), tui.Style { foreground: c_red() })
+                    v.span(repeat_glyph("▯", n - lit), tui.Style { foreground: c_border() })
+                }
+            }
+        }
+    }
+}
+
+/// Plot signed samples from oldest to newest. Join each point to the previous
+/// one at half-cell resolution so transients survive narrow scopes.
+priv fn scope_rows(snap: sequencer.ScopeSnapshot, width: u64, height: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for _ in 0..height { rows.push(std.text.with_capacity(width * 3)) }
+    let count = synth.SCOPE_SAMPLES
+    let prev = 0u64
+    let next = 0u64
+    for x in 0..width {
+        let pos = x * (count - 1)
+        let i = pos / (width - 1)
+        let mix = (pos % (width - 1)).to_f64() / (width - 1).to_f64()
+        let a = snap.samples[(snap.pos + i) % count].to_f64()
+        let b = snap.samples[(snap.pos + i + 1) % count].to_f64()
+        let sample = a + (b - a) * mix
+        let y = scope_y(sample, height)
+        if x == 0 { prev = y }
+        let lo = std.num.min(prev, y)
+        let hi = std.num.max(prev, y)
+        while next <= i {
+            let point = scope_y(snap.samples[(snap.pos + next) % count].to_f64(), height)
+            lo = std.num.min(lo, point)
+            hi = std.num.max(hi, point)
+            next += 1
+        }
+        for r in 0..height {
+            let top = r * 2
+            let glyph = if hi < top || lo > top + 1 { " " }
+                else if lo > top { "▄" }
+                else if hi == top { "▀" }
+                else { "█" }
+            rows[r].push(glyph)
+        }
+        prev = y
+    }
+    rows
+}
+
+priv fn scope_y(sample: f64, height: u64) -> u64 {
+    ((1.0 - std.f64.clamp(sample, -1.0, 1.0)) * (height * 2 - 1).to_f64() * 0.5 + 0.5).to_u64()
+}
+
+priv fn draw_controls(s: AppState, l: Layout, mut v: tui.View<UiMsg>) {
+    let tr: view pattern.Track = s.active_pattern().tracks[s.cursor_track]
+    let step = tr.steps[s.cursor_step]
+    let focus = s.param_focus
+    v.row(width: .Fill, height: .fixed(6), padding: .x(1)) { v =>
+        v.col(width: .fixed(l.left), height: .Fill) { v =>
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                let title = if l.left >= 36 { "TRACK SOUND" } else { "TRACK" }
+                v.text("$title  ${s.cursor_track + 1} · ${tr.kind.label()}", foreground: c_amber(), bold: true)
+                v.spacer(.Fill, .fixed(1))
+                let len = if tr.euclid_pulses > 0 { "E(${tr.euclid_pulses}/${tr.length})" } else { "LEN ${pad2(tr.length.to_u64())}" }
+                v.text("$len ", foreground: if tr.length != 16 || tr.euclid_pulses > 0 { c_cyan() } else { c_muted() })
+            }
+            let w = l.left.to_u64()
+            draw_fader(mut v, w, focus, .TrackVol, "p_vol", "VOL", "${tr.volume}", tr.volume.to_i64(), 0, 100)
+            draw_fader(mut v, w, focus, .TrackTune, "p_tun", "TUNE", "${fmt_signed(tr.tune.to_i64())}st", tr.tune.to_i64(), -12, 12)
+            draw_fader(mut v, w, focus, .TrackDecay, "p_dec", "DECAY", "${tr.decay}", tr.decay.to_i64(), 10, 100)
+            draw_fader(mut v, w, focus, .TrackTone, "p_ton", "TONE", "${tr.tone}", tr.tone.to_i64(), 0, 100)
+            draw_fader(mut v, w, focus, .TrackPan, "p_pan", "PAN", fmt_pan(tr.pan), tr.pan.to_i64(), -64, 64)
+        }
+        v.divider(foreground: c_border(), border: .Single, axis: .Vertical)
+        v.col(width: .fixed(l.right), height: .Fill) { v =>
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                v.text(" STEP ${pad2(s.cursor_step + 1)}  P-LOCKS", foreground: c_cyan(), bold: true)
+                v.spacer(.Fill, .fixed(1))
+                let state = if !step.active { "OFF" } else if step.velocity >= 115 { "ACC" } else if step.velocity < 75 { "GHO" } else { "VEL" }
+                v.text("$state ${pad3_u(step.velocity.to_u64())}  ", foreground: c_ink(), bold: true)
+                v.text(if step.has_plock() { "LOCK " } else { "CLEAN" }, foreground: if step.has_plock() { c_cyan() } else { c_muted() })
+            }
+            let w = l.right.to_u64()
+            draw_fader(mut v, w, focus, .StepPitch, "p_spit", "PITCH", "${fmt_signed(step.pitch.to_i64())}st", step.pitch.to_i64(), -24, 24)
+            draw_fader(mut v, w, focus, .StepDecay, "p_sdec", "DECAY", "${fmt_signed(step.decay.to_i64())}%", step.decay.to_i64(), -50, 50)
+            draw_fader(mut v, w, focus, .StepProb, "p_sprb", "PROB", "${step.probability}%", step.probability.to_i64(), 0, 100)
+            draw_fader(mut v, w, focus, .StepRatchet, "p_srat", "RATCHET", "${step.ratchet}x", step.ratchet.to_i64(), 1, 4)
+            v.row(width: .Fill, height: .fixed(1), padding: .x(1), gap: 1) { v =>
+                v.text("v  VEL", foreground: c_muted(), width: .fixed(7))
+                v.progress(permille: (step.velocity.to_u64() * 1000 / 127).to_u16(), width: .Fill, foreground: c_muted(), track_color: c_sunken())
+                v.text("${step.velocity}", foreground: c_muted(), width: .fixed(6), align: .End)
+            }
+        }
+    }
+}
+
+priv fn draw_fader(
+    mut v: tui.View<UiMsg>, width: u64, focus: pattern.ParamFocus, target: pattern.ParamFocus,
+    key: str, label: str, value: str, n: i64, low: i64, high: i64,
+) {
+    let focused = focus == target
+    let locked = match target {
+        .StepPitch | .StepDecay => n != 0,
+        .StepProb => n != 100,
+        .StepRatchet => n != 1,
+        _ => false,
+    }
+    let ink = if focused { c_amber() } else if locked { c_cyan() } else { c_ink() }
+    let bar = width - 17
+    let range = (high - low).to_u64()
+    let pos = (pattern.clamp_i64(n - low, 0, high - low).to_u64() * (bar - 1) + range / 2) / range
+    let origin = if low < 0 { bar / 2 } else { 0u64 }
+    v.row_keyed(key, width: .Fill, height: .fixed(1)) { v =>
+        v.text(if focused { "▸" } else { " " }, foreground: ink)
+        v.text(label, width: .fixed(7), bold: true, foreground: if focused { c_dark_ink() } else { ink },
+            background: if focused { c_amber() } else { c_bg() })
+        v.spacer(.fixed(1), .fixed(1))
+        v.rich(width: .fixed(bar.to_u16()), height: .fixed(1), background: c_sunken()) { v =>
+            if target is .StepRatchet {
+                for i in 0..4u64 {
+                    let size = (i + 1) * bar / 4 - i * bar / 4
+                    let on = i < n.to_u64()
+                    v.span(repeat_glyph(if on { "━" } else { "─" }, size - 1), tui.Style { foreground: if on { ink } else { c_dim() } })
+                    v.span(" ")
+                }
+            } else {
+                let start = std.num.min(origin, pos)
+                let end = std.num.max(origin, pos)
+                v.span(repeat_glyph("─", start), tui.Style { foreground: c_dim() })
+                if pos < origin { v.span("█", tui.Style { foreground: ink }) }
+                v.span(repeat_glyph("━", end - start), tui.Style { foreground: ink })
+                if pos >= origin { v.span("█", tui.Style { foreground: ink }) }
+                v.span(repeat_glyph("─", bar - end - 1), tui.Style { foreground: c_dim() })
+            }
+        }
+        v.text(value, width: .fixed(7), align: .End, foreground: if locked { c_cyan() } else { ink }, bold: true)
     }
     v.on_click(UiMsg.SelectParam { param: target })
+}
+
+priv fn draw_footer(s: AppState, l: Layout, mut v: tui.View<UiMsg>) {
+    v.row(width: .Fill, height: .fixed(1), background: c_raised(), padding: .x(1), gap: 1) { v =>
+        v.text_untrusted(s.status_msg, foreground: c_ink(), width: .Fill)
+        let dirty_mark = if s.dirty_save { "*" } else { "" }
+        v.text_untrusted("${s.file_path}$dirty_mark", width: .fixed(l.cols / 4), align: .End, foreground: c_muted())
+    }
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1), gap: 2) { v =>
+        draw_hint(mut v, "Space", "Play")
+        draw_hint(mut v, "x", "Step")
+        draw_hint(mut v, "v", "Vel")
+        draw_hint(mut v, "f/F", "Param")
+        draw_hint(mut v, "+/-", "Adjust")
+        if l.cols >= 116 {
+            draw_hint(mut v, "[/]", "BPM")
+            draw_hint(mut v, "A-D", "Bank")
+        }
+        if l.cols >= 96 {
+            draw_hint(mut v, "r", "Ratchet")
+            draw_hint(mut v, "0", "Clear")
+        }
+        if l.cols >= 78 {
+            draw_hint(mut v, "w", "Save")
+            draw_hint(mut v, "b", "FLAC")
+        }
+        draw_hint(mut v, "?", "Help")
+        draw_hint(mut v, "q", "Quit")
+    }
+}
+
+priv fn draw_help(mut v: tui.View<UiMsg>) {
+    v.overlay(
+        "help_modal",
+        width: .fixed(64),
+        height: .fixed(20),
+        background: c_raised(),
+        border: .Rounded,
+        border_color: c_amber(),
+        padding: .xy(2, 1),
+        anchor: .Center,
+        backdrop: true,
+        backdrop_alpha: 160,
+    ) { v =>
+        v.text("TAKT · CONTROLS", foreground: c_amber(), bold: true)
+        v.divider(foreground: c_border(), border: .Single)
+        v.text("h/j/k/l or Arrows   Move cursor (or click any pad)", foreground: c_ink())
+        v.text("Space               Play / Stop transport", foreground: c_ink())
+        v.text("x / Enter           Toggle step · v Cycle velocity", foreground: c_ink())
+        v.text("p                   Audition selected drum voice", foreground: c_ink())
+        v.text("1-8 / m / s         Quick mute / Mute / Solo track", foreground: c_ink())
+        v.text("< / >               Track length 1..32 (polyrhythm!)", foreground: c_ink())
+        v.text("Tab                 Switch step page (01-16 / 17-32)", foreground: c_ink())
+        v.text("e / E               Euclidean rhythm / Rotate hits", foreground: c_ink())
+        v.text("f/F  +/-  r  0      Param / Adjust / Ratchet / Clear", foreground: c_ink())
+        v.text("[ / ]  { / }        Tempo ±1 / ±5 BPM · , / . Swing", foreground: c_ink())
+        v.text("A / B / C / D       Switch pattern bank · R Reset bar", foreground: c_ink())
+        v.text("w / b / c           Save TOML / Bounce FLAC / Clear track", foreground: c_ink())
+        v.spacer(.Fill, .Fill)
+        v.text("Press Esc or ? to close", foreground: c_muted())
+    }
+    v.on_backdrop_click(UiMsg.CloseHelp)
 }
 
 priv fn draw_hint(mut v: tui.View<UiMsg>, key: str, label: str) {

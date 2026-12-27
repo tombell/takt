@@ -44,7 +44,9 @@ Render a pattern straight to lossless FLAC without opening the UI:
 
 ## Controls
 
-Click any step pad, bank tab, mute/solo badge, track label, or parameter chip with the mouse, or drive everything from the keyboard:
+Use at least 66×22 terminal cells. At 110×32, the pads grow to 5×2 cells and the lower edge shows velocity. Diamonds mark parameter locks, brackets mark the cursor, and each track has its own playhead.
+
+Click a pad to toggle it or a track label to audition it. Click a fader to select it, then use `+` or `-` to adjust its value. The transport, bank tabs, page selector and mute/solo badges also respond to clicks.
 
 | Key | Action |
 |---|---|

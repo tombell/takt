@@ -1,32 +1,70 @@
 namespace takt
 
-test "tui layout passes full frame and focus audit at 80x24 and 116x32" {
+priv fn frame_ok(app: tui.TestApp<UiMsg>) {
+    let issues = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert issues.len() == 0
+    assert tui.audit_focus(app.rt).len() == 0
+}
+
+priv fn rect_of(app: tui.TestApp<UiMsg>, id: tui.Id) -> ui.tokens.Area {
+    let .Some(rect) = app.rt.node_rect(id) else {
+        assert false
+        return ui.tokens.Area.zero()
+    }
+    assert rect.w > 0 && rect.h > 0
+    rect
+}
+
+priv fn click_at(mut app: tui.TestApp<UiMsg>, x: u16, y: u16) -> UiMsg {
+    let .Some(ix) = app.click(x, y) else {
+        assert false
+        return UiMsg.AudioTick
+    }
+    let .Some(msg) = app.rt.msg_at(ix) else {
+        assert false
+        return UiMsg.AudioTick
+    }
+    msg
+}
+
+test "resizing keeps all eight tracks and sixteen steps visible and auditable" {
     let s = AppState.new(pattern.Project.starter(), "groove.toml")
     s.playing = true
     s.display_step = 4
-    s.peak_l = 620
-    s.peak_r = 540
     s.audio_status = 1
-
-    let app80 = tui.TestApp.new<UiMsg>(80, 24)
-    let bytes80 = app80.draw { mut v => draw_app(s, mut v) }
-    assert bytes80 > 0
-    let issues80 = tui.audit_frame(app80.rt.view.decl, app80.rt.laid, app80.rt.grid)
-    assert issues80.len() == 0
-    let fissues80 = tui.audit_focus(app80.rt)
-    assert fissues80.len() == 0
-    assert app80.contains("TAKT")
-    assert app80.contains("124 BPM")
-    assert app80.contains("BD")
-    assert app80.contains("BS")
-
-    let app116 = tui.TestApp.new<UiMsg>(116, 32)
-    let bytes116 = app116.draw { mut v => draw_app(s, mut v) }
-    assert bytes116 > 0
-    let issues116 = tui.audit_frame(app116.rt.view.decl, app116.rt.laid, app116.rt.grid)
-    assert issues116.len() == 0
-    let fissues116 = tui.audit_focus(app116.rt)
-    assert fissues116.len() == 0
+    let app = tui.TestApp.new<UiMsg>(40, 16)
+    let root = tui.Id.root().child("root")
+    let sizes = [
+        (40u16, 16u16), (65, 24), (66, 22), (77, 23), (78, 24), (80, 24),
+        (90, 26), (109, 31), (110, 32), (116, 32), (95, 34), (96, 34),
+        (120, 36), (160, 48), (80, 21), (80, 24),
+    ]
+    for size in sizes {
+        let (w, h) = size
+        app.resize(w, h)
+        s.show_help = false
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        frame_ok(app)
+        if w < 66 || h < 22 {
+            assert app.contains("Resize")
+            assert app.rt.node_rect(root.child("trk_0")).is_none()
+            continue
+        }
+        assert app.contains("TAKT") && app.contains("BD") && app.contains("BS")
+        assert app.contains("P-LOCKS") && app.contains("Quit")
+        if w == 80 { assert app.contains("124 BPM") }
+        let first = rect_of(app, root.child("trk_0").child("p_0"))
+        let last = rect_of(app, root.child("trk_7").child("p_15"))
+        assert first.w == last.w && first.h == last.h
+        assert first.h == (if h >= 32 { 2u16 } else { 1u16 })
+        if w >= 110 { assert first.w >= 5 }
+        assert last.right() < w.to_u64()
+        assert last.bottom() <= rect_of(app, root.child("scope")).y.to_u64()
+        s.show_help = true
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        frame_ok(app)
+        assert app.contains("Press Esc or ? to close")
+    }
 }
 
 test "tui help overlay passes layout audit and closes on escape" {
@@ -73,25 +111,106 @@ test "keyboard controls edit steps polyrhythms p-locks banks and transport" {
     assert s.pending_cmds.len() == 1
 }
 
-test "mouse click on step pad toggles step via tui hit testing" {
+test "whole pad and transport targets dispatch the correct actions on page two" {
     let s = AppState.new(pattern.Project.starter(), "takt.toml")
-    let app = tui.TestApp.new<UiMsg>(90, 26)
+    let app = tui.TestApp.new<UiMsg>(120, 36)
+    let root = tui.Id.root().child("root")
+    let transport = root.child("transport")
     let _ = app.draw { mut v => draw_app(s, mut v) }
+    let page = rect_of(app, transport.child("page_btn"))
+    let _ = handle_ui_msg(mut s, click_at(mut app, page.x, page.y))
+    assert s.page == 1
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+    let row = root.child("trk_7")
+    let pad = rect_of(app, row.child("p_31"))
+    let top = click_at(mut app, pad.x, pad.y)
+    let bottom = click_at(mut app, pad.x + pad.w - 1, pad.y + 1)
+    assert top == bottom && bottom == UiMsg.ClickStep { track: 7, step: 31 }
+    let _ = handle_ui_msg(mut s, move bottom)
+    assert s.active_pattern().tracks[7].length == 32
+    assert s.active_pattern().tracks[7].steps[31].active
+    assert s.cursor_step == 31 && s.cursor_track == 7
+    let targets = [
+        (transport.child("play_btn"), UiMsg.TogglePlay),
+        (transport.child("bank_2"), UiMsg.SelectBank { bank: 2 }),
+        (row.child("sel"), UiMsg.SelectTrack { track: 7 }),
+        (row.child("mute"), UiMsg.ToggleMute { track: 7 }),
+        (row.child("solo"), UiMsg.ToggleSolo { track: 7 }),
+    ]
+    for pair in targets {
+        let (id, expected) = pair
+        let rect = rect_of(app, id)
+        assert click_at(mut app, rect.x, rect.y + rect.h - 1) == expected
+    }
+}
 
-    let pad_id = tui.Id.root().child("root").child("trk_0").child("p_1")
-    let .Some(rect) = app.rt.node_rect(pad_id) else {
-        assert false
-        return
+test "faders keep their click targets across tracks, locks and focus changes" {
+    let s = AppState.new(pattern.Project.starter(), "takt.toml")
+    let app = tui.TestApp.new<UiMsg>(80, 24)
+    let root = tui.Id.root().child("root")
+    let keys = ["p_spit", "p_sdec", "p_sprb", "p_srat", "p_vol", "p_tun", "p_dec", "p_ton", "p_pan"]
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+    let before: Vec<ui.tokens.Area> = []
+    for key in keys { before.push(rect_of(app, root.child(key))) }
+    s.cursor_track = 7
+    s.cursor_step = 15
+    s.project.banks[0].tracks[7].pan = -64
+    s.project.banks[0].tracks[7].steps[15] = pattern.Step {
+        active: false, pitch: -24, decay: 50, probability: 0, ratchet: 4,
     }
-    let .Some(msg_ix) = app.click(rect.x, rect.y) else {
-        assert false
-        return
+    let param = pattern.ParamFocus.StepPitch
+    for i in 0..9u64 {
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        let rect = rect_of(app, root.child(keys[i]))
+        assert rect == before[i]
+        let msg = click_at(mut app, rect.x + rect.w / 2, rect.y)
+        assert msg == UiMsg.SelectParam { param }
+        let _ = handle_ui_msg(mut s, move msg)
+        assert s.param_focus == param && !s.dirty_save
+        param = param.next()
     }
-    let .Some(msg) = app.rt.msg_at(msg_ix) else {
-        assert false
-        return
+    assert app.contains("-24st") && app.contains("+50%") && app.contains("L64")
+    assert app.contains("SUB BASS") && app.contains("OFF")
+}
+
+test "cursor and polyrhythmic playhead remain visible together" {
+    let s = AppState.new(pattern.Project.starter(), "takt.toml")
+    s.project.active_bank = 2
+    s.playing = true
+    s.display_step = 18
+    s.cursor_track = 7
+    let app = tui.TestApp.new<UiMsg>(110, 32)
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+    let pad = rect_of(app, tui.Id.root().child("root").child("trk_7").child("p_0"))
+    let x = pad.x.to_u64()
+    let y = pad.y.to_u64()
+    assert app.row(y).contains("[■]")
+    let lit = terminal.cell_style(app.rt.grid, x, y).bg
+    assert lit == terminal.cell_style(app.rt.grid, pad.right() - 1, y).bg
+    s.project.banks[2].tracks[7].muted = true
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+    assert app.row(y).contains("[■]")
+    assert terminal.cell_style(app.rt.grid, x, y).bg != lit
+}
+
+test "scope preserves polarity across ring wrap and meters separate silence from full scale" {
+    let s = AppState.new(pattern.Project.starter(), "takt.toml")
+    s.peak_r = 1000
+    let app = tui.TestApp.new<UiMsg>(120, 36)
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+    let scope = rect_of(app, tui.Id.root().child("root").child("scope"))
+    let x = scope.x.to_u64()
+    let y = scope.y.to_u64()
+    assert app.row(y + 2).contains("▄▄▄▄")
+    assert app.row(y + 1).contains("L ▯▯▯▯")
+    assert app.row(y + 3).contains("R ▮▮▮▮")
+    assert terminal.cell_style(app.rt.grid, 3, y + 3).fg != terminal.cell_style(app.rt.grid, x - 3, y + 3).fg
+    s.scope.pos = 96
+    for i in 0..32u64 {
+        s.scope.samples[i] = -1.0
+        s.scope.samples[i + 32] = 1.0
     }
-    assert msg == UiMsg.ClickStep { track: 0, step: 1 }
-    let _ = handle_ui_msg(mut s, move msg)
-    assert s.active_pattern().tracks[0].steps[1].active
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+    assert terminal.cell_text(app.rt.grid, x, y) == "▀"
+    assert terminal.cell_text(app.rt.grid, scope.right() - 1, scope.bottom() - 1) == "▄"
 }
