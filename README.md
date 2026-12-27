@@ -8,6 +8,8 @@ A polyrhythmic terminal drum machine and beat sequencer for macOS.
 
 `takt` synthesizes ten built-in drum and bass voices on the fly, loads `.flac` one-shot samples on any track, runs every voice through a BPM-synced stereo delay, room reverb, and live DJ master FX bus, and exports lossless `.flac` loops and hand-editable `.toml` projects.
 
+![takt main sequencer view](docs/screenshot-main.png)
+
 ## Features
 
 - **10 built-in synth voices** — Kick (`BD`), Snare (`SD`), Clap (`CP`), Closed Hat (`CH`, chokes `OH`), Open Hat (`OH`), Low Tom (`LT`), Rim/Perc (`RS`), Sub/Acid Bass (`BS`), 808 Cowbell (`CB`), and Dub Minor-7th Chord (`CD`), swappable live on any track (`V`).
@@ -16,6 +18,20 @@ A polyrhythmic terminal drum machine and beat sequencer for macOS.
 - **Polyrhythms & Parameter Locks** — independent track lengths (`1..32` steps across two pages), Euclidean rhythms (`e`/`E`), per-step pitch (`-24..+24st`), decay (`-50..+50%`), probability (`0..100%`), ratchets (`1x..4x`), velocity accents, and 303-style acid slide (`S`).
 - **4 starter banks (`A`–`D`)** — House, Breakbeat, Polyrhythm (`16/12/9/7` with Chord & Cowbell), and blank Init.
 - **Save & bounce** — save projects as plain TOML (`w`) and export 16-bit 44.1 kHz stereo `.flac` loops interactively (`b`) or from the command line (`takt render`).
+
+## Screenshots
+
+### Polyrhythm & Master Performance FX
+
+Independent track lengths (`16`/`12`/`9`/`7`), Dub Chord (`CD`) and Cowbell (`CB`) voices, sample-backed tracks (`SP`), and the `BUS` panel with a live resonant DJ low-pass filter:
+
+![takt polyrhythm and master FX bus view](docs/screenshot-fx.png)
+
+### Fuzzy `.flac` Sample Browser
+
+Press `L` on any track to fuzzy-search `.flac` one-shots and audition hits live as you move through matches:
+
+![takt fuzzy FLAC sample browser modal](docs/screenshot-samples.png)
 
 ## Getting Started
 
