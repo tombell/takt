@@ -14,6 +14,19 @@ priv fn default_flac_path(toml_path: str, bank: u8) -> str {
     "${stem}-bank-${bn}.flac"
 }
 
+priv fn collect_bank_sample_paths(pat: pattern.Pattern) -> [str; 8] {
+    [
+        pat.tracks[0].sample_path.clone(),
+        pat.tracks[1].sample_path.clone(),
+        pat.tracks[2].sample_path.clone(),
+        pat.tracks[3].sample_path.clone(),
+        pat.tracks[4].sample_path.clone(),
+        pat.tracks[5].sample_path.clone(),
+        pat.tracks[6].sample_path.clone(),
+        pat.tracks[7].sample_path.clone(),
+    ]
+}
+
 priv fn flush_state_effects(
     mut state: AppState,
     audio_sink: std.sync.Sink<sequencer.AudioCmd>,
@@ -24,6 +37,29 @@ priv fn flush_state_effects(
         let _ = audio_sink.try_send(state.pending_cmds[i].clone())
     }
     state.pending_cmds.clear()
+
+    if state.pending_sync_bank_samples {
+        state.pending_sync_bank_samples = false
+        let paths = collect_bank_sample_paths(state.active_pattern())
+        let _ = io_sink.try_send(IoJob.SyncBankSamples { paths })
+    }
+
+    if state.pending_scan_samples {
+        state.pending_scan_samples = false
+        let _ = io_sink.try_send(IoJob.ScanSamples { root_dir: state.picker_dir.clone() })
+    }
+
+    if state.pending_load_sample is .Some((track, path)) {
+        let lp = path.clone()
+        state.pending_load_sample = .None
+        let _ = io_sink.try_send(IoJob.LoadSample { track, path: lp })
+    }
+
+    if state.pending_audition_sample is .Some(path) {
+        let ap = path.clone()
+        state.pending_audition_sample = .None
+        let _ = io_sink.try_send(IoJob.AuditionSample { path: ap })
+    }
 
     if state.pending_save {
         state.pending_save = false
@@ -53,7 +89,7 @@ priv fn sync_telemetry(
     meter_atom: std.sync.Shared<std.sync.Atomic<u64>>,
     scope_shared: std.sync.Shared<std.sync.Mutex<sequencer.ScopeSnapshot>>,
     audio_ready: std.sync.Shared<std.sync.Atomic<u64>>,
-    notice_shared: std.sync.Shared<std.sync.Mutex<Option<str>>>,
+    inbox_shared: std.sync.Shared<std.sync.Mutex<IoInbox>>,
 ) {
     let (_, step) = sequencer.unpack_transport(atomic_load(transport_atom))
     state.display_step = step
@@ -65,15 +101,24 @@ priv fn sync_telemetry(
     let _ = std.sync.Shared.try_with_mutex(scope_shared) { snap =>
         state.scope = snap.clone()
     }
-    let _ = std.sync.Shared.try_with_mutex(notice_shared) { mut slot =>
-        if slot is .Some(msg) {
+    let got_scan: Option<Vec<str>> = .None
+    let _ = std.sync.Shared.try_with_mutex(inbox_shared) { mut box =>
+        if box.notice is .Some(msg) {
             state.status_msg = msg.clone()
-            slot = .None
+            box.notice = .None
         }
+        if box.scanned_samples is .Some(files) {
+            got_scan = .Some(files.clone())
+            box.scanned_samples = .None
+        }
+    }
+    if got_scan is .Some(files) {
+        state.picker_files = files
+        refresh_picker_matches(mut state)
     }
 }
 
-priv fn run_interactive(move project: pattern.Project, file_path: str) -> u8
+priv fn run_interactive(move project: pattern.Project, file_path: str, sample_dir: str) -> u8
     needs {
         std.sys.Env,
         std.sys.Fs,
@@ -93,7 +138,7 @@ priv fn run_interactive(move project: pattern.Project, file_path: str) -> u8
 
     let cmd_ch = std.sync.Channel.new<sequencer.AudioCmd>(64)
     let cmd_sink = cmd_ch.sink()
-    let io_ch = std.sync.Channel.new<IoJob>(16)
+    let io_ch = std.sync.Channel.new<IoJob>(32)
     let io_sink = io_ch.sink()
     let ui_ch = std.sync.Channel.new<UiMsg>(64)
     let ui_sink = ui_ch.sink()
@@ -102,10 +147,12 @@ priv fn run_interactive(move project: pattern.Project, file_path: str) -> u8
     let meter_atom = std.sync.Shared.new_atomic<u64>(0)
     let scope_shared = std.sync.Shared.new_mutex<sequencer.ScopeSnapshot>(sequencer.ScopeSnapshot {})
     let audio_ready = std.sync.Shared.new_atomic<u64>(0)
-    let notice_shared = std.sync.Shared.new_mutex<Option<str>>(.None)
+    let inbox_shared = std.sync.Shared.new_mutex<IoInbox>(IoInbox {})
 
     let state = AppState.new(move project, file_path)
+    state.picker_dir = sample_dir.clone()
     let initial_pat = state.active_pattern().to_owned()
+    let initial_paths = collect_bank_sample_paths(initial_pat)
 
     let caps = terminal.caps_from_env()
     let cfg = tui.RunConfig {
@@ -129,10 +176,14 @@ priv fn run_interactive(move project: pattern.Project, file_path: str) -> u8
             run_audio_worker(initial_pat, cmd_ch, move uis, move ts, move ms, move ss, move rs, waker_audio)
         }
         let t_io = fork {
+            let asink = cmd_sink.share()
             let uis = ui_sink.share()
-            let ns = notice_shared.share()
-            run_io_worker(io_ch, move uis, move ns, waker_io)
+            let is = inbox_shared.share()
+            run_io_worker(io_ch, move asink, move uis, move is, waker_io)
         }
+
+        // Preload any `.flac` sample paths saved on the initial bank.
+        let _ = io_sink.try_send(IoJob.SyncBankSamples { paths: initial_paths })
 
         exit_code = tui.run(
             mut rt,
@@ -141,7 +192,7 @@ priv fn run_interactive(move project: pattern.Project, file_path: str) -> u8
             wch,
             ui_ch,
             { mut st, mut v =>
-                sync_telemetry(mut st, transport_atom, meter_atom, scope_shared, audio_ready, notice_shared)
+                sync_telemetry(mut st, transport_atom, meter_atom, scope_shared, audio_ready, inbox_shared)
                 draw_app(st, mut v)
             },
             { mut st, move msg =>
@@ -158,12 +209,12 @@ priv fn run_interactive(move project: pattern.Project, file_path: str) -> u8
 
         let _ = cmd_sink.send(sequencer.AudioCmd.Stop)
         let _ = io_sink.send(IoJob.Stop)
-        std.sync.Sink.release(move cmd_sink)
         std.sync.Sink.release(move io_sink)
         std.tasks.Task.join_ok(move t_audio)
         std.tasks.Task.join_ok(move t_io)
     }
 
+    std.sync.Sink.release(move cmd_sink)
     std.sync.Sink.release(move ui_sink)
     std.sync.Channel.release(move cmd_ch)
     std.sync.Channel.release(move io_ch)
@@ -172,7 +223,7 @@ priv fn run_interactive(move project: pattern.Project, file_path: str) -> u8
     std.sync.Shared.release_atomic(move meter_atom)
     std.sync.Shared.release_mutex(move scope_shared)
     std.sync.Shared.release_atomic(move audio_ready)
-    std.sync.Shared.release_mutex(move notice_shared)
+    std.sync.Shared.release_mutex(move inbox_shared)
 
     if exit_code == 0 { 0u8 } else { 1u8 }
 }
@@ -182,7 +233,7 @@ priv fn usage_text() -> str {
     takt $VERSION — polyrhythmic TUI drum machine & beat sequencer
 
     Usage:
-      takt [FILE.toml]                             Launch interactive TUI (loads FILE if present)
+      takt [--samples DIR] [FILE.toml]             Launch interactive TUI (loads FILE if present)
       takt render [FILE.toml] -o OUT.flac [OPTS]   Bounce pattern headlessly to lossless FLAC
       takt --snapshot [COLS] [ROWS]                Print one rendered TUI frame to stdout
       takt --help | --version
@@ -292,8 +343,9 @@ priv fn run_render_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     }
     let bi = bank_idx.to_u64()
     let bpm = proj.banks[bi].bpm
+    let samples = load_sample_bank_for_pattern(proj.banks[bi])
     let bytes = try {
-        bounce.to_flac(proj.banks[bi], bars, seed)?
+        bounce.to_flac_with_samples(proj.banks[bi], move samples, bars, seed)?
     } catch {
         bounce.Error { msg } => {
             std.sys.Stdio.eprintln("takt: $msg")
@@ -383,16 +435,38 @@ pub fn main() -> u8 {
             if cmd == "--snapshot" {
                 return run_snapshot_cli(args)
             }
-            let proj = try {
-                load_or_starter(cmd, false)?
-            } catch {
-                codec.Error { msg } => {
-                    std.sys.Stdio.eprintln("takt: $msg")
-                    return 1u8
-                },
-            }
-            return run_interactive(move proj, cmd)
         }
-        run_interactive(pattern.Project.starter(), "takt.toml")
+
+        let sample_dir: str = "."
+        let file_path: Option<str> = .None
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i].clone()
+            if (a == "--samples" || a == "-s") && i + 1 < args.len() {
+                sample_dir = args[i + 1].clone()
+                i += 2
+            } else if a.starts_with("-") {
+                std.sys.Stdio.eprintln("takt: unknown option '$a'")
+                return 2u8
+            } else {
+                file_path = .Some(a)
+                i += 1
+            }
+        }
+
+        match file_path {
+            .Some(p) => {
+                let proj = try {
+                    load_or_starter(p, false)?
+                } catch {
+                    codec.Error { msg } => {
+                        std.sys.Stdio.eprintln("takt: $msg")
+                        return 1u8
+                    },
+                }
+                run_interactive(move proj, p, sample_dir)
+            },
+            .None => run_interactive(pattern.Project.starter(), "takt.toml", sample_dir),
+        }
     }
 }

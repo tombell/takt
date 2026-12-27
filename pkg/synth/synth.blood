@@ -8,6 +8,42 @@ priv const INV_SR: f64 = 1.0 / 44100.0
 priv const TAU: f64 = 6.28318530717958647692
 priv const PI: f64 = 3.14159265358979323846
 priv const HAT_RATIOS: [f64; 6] = [205.3, 304.4, 369.6, 522.7, 540.0, 800.0]
+priv const CHORD_RATIOS: [f64; 4] = [1.0, 1.189207115, 1.498307077, 1.781797436]
+
+/// Decoded one-shot stereo sample normalized to `[-1.0, 1.0]`.
+pub struct SampleData {
+    pub samples_l: Vec<f32>
+    pub samples_r: Vec<f32>
+    pub sample_rate: u32
+}
+
+pub fn SampleData.len_frames(s: SampleData) -> u64 {
+    std.num.min(s.samples_l.len(), s.samples_r.len())
+}
+
+/// Fixed 8-track bank of loaded one-shot samples plus a dedicated picker audition slot.
+pub struct SampleBank {
+    pub slots: [Option<SampleData>; 8]
+    pub preview: Option<SampleData> = .None
+}
+
+pub fn SampleBank.empty() -> SampleBank {
+    SampleBank {
+        slots: [.None, .None, .None, .None, .None, .None, .None, .None],
+        preview: .None,
+    }
+}
+
+pub fn SampleBank.set_slot(mut b: SampleBank, track_idx: u64, move sample: Option<SampleData>) {
+    if track_idx < pattern.NUM_TRACKS {
+        b.slots[track_idx] = sample
+    }
+}
+
+pub fn SampleBank.has_slot(b: SampleBank, track_idx: u64) -> bool {
+    if track_idx >= pattern.NUM_TRACKS { return false }
+    b.slots[track_idx].is_some()
+}
 
 /// Deterministic xorshift64* generator for audio noise and probability triggers.
 @derive(Copy, Eq)
@@ -43,9 +79,11 @@ pub fn Rng.roll_percent(mut r: Rng, percent: u8) -> bool {
     (r.next_u64() % 100) < percent.to_u64()
 }
 
-/// Active synthesizer voice state (flat inline struct for zero-alloc mixing).
+/// Active synthesizer or one-shot sample voice state (flat inline struct for zero-alloc mixing).
 pub struct Voice {
     pub active: bool = false
+    pub is_sample: bool = false
+    pub track_idx: u8 = 0
     pub kind: pattern.VoiceKind = pattern.VoiceKind.Kick
     pub age: u64 = 0
     pub phase: f64 = 0.0
@@ -53,9 +91,17 @@ pub struct Voice {
     pub hat_phases: [f64; 6] = [0.0; 6]
     pub ic1eq: f64 = 0.0
     pub ic2eq: f64 = 0.0
+    pub ic1eq_r: f64 = 0.0
+    pub ic2eq_r: f64 = 0.0
     pub gain_l: f64 = 0.0
     pub gain_r: f64 = 0.0
+    pub delay_send: f64 = 0.0
+    pub reverb_send: f64 = 0.0
     pub base_freq: f64 = 52.0
+    pub target_freq: f64 = 52.0
+    pub glide_coeff: f64 = 0.0
+    pub sample_pos: f64 = 0.0
+    pub sample_inc: f64 = 1.0
     pub amp_env: f64 = 0.0
     pub amp_decay: f64 = 0.999
     pub pitch_env: f64 = 0.0
@@ -94,9 +140,11 @@ priv fn empty_voices() -> [Voice; 16] {
     ]
 }
 
-/// Pre-allocates a zero-heap-allocation polyphonic drum synthesizer and master bus mixer.
+/// Pre-allocates a zero-runtime-allocation polyphonic drum synthesizer, sample player, and FX bus mixer.
 pub struct Mixer {
     pub voices: [Voice; 16] = empty_voices()
+    pub samples: SampleBank = SampleBank.empty()
+    pub fx_bus: FxBus
     pub rng: Rng = Rng {}
     pub peak_l: f32 = 0.0
     pub peak_r: f32 = 0.0
@@ -105,15 +153,25 @@ pub struct Mixer {
 }
 
 pub fn Mixer.new(seed: u64) -> Mixer {
-    Mixer { rng: Rng.seeded(seed) }
+    Mixer {
+        fx_bus: FxBus.new(),
+        rng: Rng.seeded(seed),
+    }
 }
 
-priv fn Mixer.alloc_slot(m: Mixer, kind: pattern.VoiceKind) -> u64 {
-    if kind is .Bass {
-        for i in 0..MAX_VOICES {
-            if m.voices[i].active && (m.voices[i].kind is .Bass) {
-                return i
-            }
+priv fn Mixer.find_melodic_voice(m: Mixer, track_idx: u8, kind: pattern.VoiceKind) -> Option<u64> {
+    for i in 0..MAX_VOICES {
+        if m.voices[i].active && !m.voices[i].is_sample && m.voices[i].track_idx == track_idx && m.voices[i].kind == kind {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Mixer.alloc_slot(m: Mixer, track_idx: u8, kind: pattern.VoiceKind, is_sample: bool) -> u64 {
+    if !is_sample && ((kind is .Bass) || (kind is .Chord)) {
+        if m.find_melodic_voice(track_idx, kind) is .Some(i) {
+            return i
         }
     }
     for i in 0..MAX_VOICES {
@@ -132,30 +190,111 @@ priv fn Mixer.alloc_slot(m: Mixer, kind: pattern.VoiceKind) -> u64 {
     best
 }
 
-/// Triggers a drum/synth voice from track defaults plus per-step p-locks.
-pub fn Mixer.trigger(mut m: Mixer, track: pattern.Track, step: pattern.Step) {
-    if track.kind is .ClosedHat {
+/// Auditions a `.flac` sample on the dedicated preview slot without replacing any track slot.
+pub fn Mixer.audition_sample(mut m: Mixer, move sample: SampleData) {
+    let sr = if sample.sample_rate > 0 { sample.sample_rate.to_f64() } else { SR }
+    m.samples.preview = .Some(sample)
+    // Stop any previous preview voice so rapid browsing stays crisp.
+    for i in 0..MAX_VOICES {
+        if m.voices[i].active && m.voices[i].is_sample && m.voices[i].track_idx == 255 {
+            m.voices[i].active = false
+        }
+    }
+    let slot = m.alloc_slot(255, .Kick, true)
+    m.voices[slot] = Voice {
+        active: true,
+        is_sample: true,
+        track_idx: 255,
+        kind: .Kick,
+        gain_l: 0.78,
+        gain_r: 0.78,
+        sample_pos: 0.0,
+        sample_inc: sr / SR,
+        amp_env: 1.0,
+        amp_decay: exp_decay_coeff(2.0),
+        tone: 1.0,
+    }
+}
+
+/// Triggers a track voice (using loaded `.flac` sample if assigned, else the track's synth engine),
+/// honoring track sends, CH->OH choke, and 303-style portamento slide on Bass/Chord.
+pub fn Mixer.trigger_track(mut m: Mixer, track_idx: u64, track: pattern.Track, step: pattern.Step) {
+    let tid = track_idx.to_u8()
+    let use_sample = track.sample_path.len() > 0 && m.samples.has_slot(track_idx)
+
+    if !use_sample && (track.kind is .ClosedHat) {
         for i in 0..MAX_VOICES {
-            if m.voices[i].active && (m.voices[i].kind is .OpenHat) {
+            if m.voices[i].active && !m.voices[i].is_sample && (m.voices[i].kind is .OpenHat) {
                 m.voices[i].choking = true
             }
         }
     }
 
-    let slot = m.alloc_slot(track.kind)
     let (gain_l, gain_r) = stereo_gains(track.volume, step.velocity, track.pan)
     let semi = track.tune.to_f64() + step.pitch.to_f64()
     let pr = pitch_ratio(semi)
     let eff_decay = pattern.clamp_i64(track.decay.to_i64() + step.decay.to_i64(), 6, 120).to_f64() / 100.0
     let tone = pattern.clamp_u8(track.tone, 0, 100).to_f64() / 100.0
+    let delay_send = pattern.clamp_u8(track.delay_send, 0, 100).to_f64() / 100.0
+    let reverb_send = pattern.clamp_u8(track.reverb_send, 0, 100).to_f64() / 100.0
 
+    // Sample one-shot playback
+    if use_sample {
+        let sr = match m.samples.slots[track_idx] {
+            .Some(sd) => if sd.sample_rate > 0 { sd.sample_rate.to_f64() } else { SR },
+            .None => SR,
+        }
+        let slot = m.alloc_slot(tid, track.kind, true)
+        m.voices[slot] = Voice {
+            active: true,
+            is_sample: true,
+            track_idx: tid,
+            kind: track.kind,
+            gain_l: gain_l * 1.05,
+            gain_r: gain_r * 1.05,
+            delay_send,
+            reverb_send,
+            sample_pos: 0.0,
+            sample_inc: (sr / SR) * pr,
+            amp_env: 1.0,
+            amp_decay: exp_decay_coeff(0.12 + eff_decay * 1.45),
+            tone,
+        }
+        return
+    }
+
+    // 303-style portamento slide on active Bass or Chord voices
+    if step.slide && ((track.kind is .Bass) || (track.kind is .Chord)) {
+        if m.find_melodic_voice(tid, track.kind) is .Some(si) {
+            let root = if track.kind is .Bass { 65.4063913 } else { 130.8127826 }
+            let scale = if track.kind is .Bass { 0.88 } else { 0.78 }
+            m.voices[si].target_freq = root * pr
+            m.voices[si].glide_coeff = exp_decay_coeff(0.048)
+            m.voices[si].gain_l = gain_l * scale
+            m.voices[si].gain_r = gain_r * scale
+            m.voices[si].delay_send = delay_send
+            m.voices[si].reverb_send = reverb_send
+            m.voices[si].amp_env = std.f64.max(m.voices[si].amp_env, 0.92)
+            m.voices[si].amp_decay = exp_decay_coeff(0.12 + eff_decay * 0.50)
+            m.voices[si].pitch_env = std.f64.max(m.voices[si].pitch_env, 0.72)
+            m.voices[si].tone = tone
+            m.voices[si].choking = false
+            return
+        }
+    }
+
+    let slot = m.alloc_slot(tid, track.kind, false)
     let v = match track.kind {
         .Kick => Voice {
             active: true,
+            track_idx: tid,
             kind: .Kick,
             gain_l: gain_l * 1.15,
             gain_r: gain_r * 1.15,
+            delay_send,
+            reverb_send,
             base_freq: 48.0 * pr,
+            target_freq: 48.0 * pr,
             amp_env: 1.0,
             amp_decay: exp_decay_coeff(0.08 + eff_decay * 0.42),
             pitch_env: 1.0,
@@ -164,10 +303,14 @@ pub fn Mixer.trigger(mut m: Mixer, track: pattern.Track, step: pattern.Step) {
         },
         .Snare => Voice {
             active: true,
+            track_idx: tid,
             kind: .Snare,
             gain_l: gain_l * 0.95,
             gain_r: gain_r * 0.95,
+            delay_send,
+            reverb_send,
             base_freq: 185.0 * pr,
+            target_freq: 185.0 * pr,
             amp_env: 1.0,
             amp_decay: exp_decay_coeff(0.05 + eff_decay * 0.22),
             pitch_env: 1.0,
@@ -178,40 +321,56 @@ pub fn Mixer.trigger(mut m: Mixer, track: pattern.Track, step: pattern.Step) {
         },
         .Clap => Voice {
             active: true,
+            track_idx: tid,
             kind: .Clap,
             gain_l: gain_l * 0.95,
             gain_r: gain_r * 0.95,
+            delay_send,
+            reverb_send,
             base_freq: 1050.0 * pr,
+            target_freq: 1050.0 * pr,
             amp_env: 1.0,
             amp_decay: exp_decay_coeff(0.06 + eff_decay * 0.24),
             tone,
         },
         .ClosedHat => Voice {
             active: true,
+            track_idx: tid,
             kind: .ClosedHat,
             gain_l: gain_l * 0.65,
             gain_r: gain_r * 0.65,
+            delay_send,
+            reverb_send,
             base_freq: pr,
+            target_freq: pr,
             amp_env: 1.0,
             amp_decay: exp_decay_coeff(0.015 + eff_decay * 0.085),
             tone,
         },
         .OpenHat => Voice {
             active: true,
+            track_idx: tid,
             kind: .OpenHat,
             gain_l: gain_l * 0.62,
             gain_r: gain_r * 0.62,
+            delay_send,
+            reverb_send,
             base_freq: pr,
+            target_freq: pr,
             amp_env: 1.0,
             amp_decay: exp_decay_coeff(0.12 + eff_decay * 0.55),
             tone,
         },
         .Tom => Voice {
             active: true,
+            track_idx: tid,
             kind: .Tom,
             gain_l: gain_l * 0.95,
             gain_r: gain_r * 0.95,
+            delay_send,
+            reverb_send,
             base_freq: 92.0 * pr,
+            target_freq: 92.0 * pr,
             amp_env: 1.0,
             amp_decay: exp_decay_coeff(0.08 + eff_decay * 0.34),
             pitch_env: 1.0,
@@ -220,10 +379,14 @@ pub fn Mixer.trigger(mut m: Mixer, track: pattern.Track, step: pattern.Step) {
         },
         .Rim => Voice {
             active: true,
+            track_idx: tid,
             kind: .Rim,
             gain_l: gain_l * 0.85,
             gain_r: gain_r * 0.85,
+            delay_send,
+            reverb_send,
             base_freq: 460.0 * pr,
+            target_freq: 460.0 * pr,
             amp_env: 1.0,
             amp_decay: exp_decay_coeff(0.014 + eff_decay * 0.08),
             pitch_env: 1.0,
@@ -232,14 +395,50 @@ pub fn Mixer.trigger(mut m: Mixer, track: pattern.Track, step: pattern.Step) {
         },
         .Bass => Voice {
             active: true,
+            track_idx: tid,
             kind: .Bass,
             gain_l: gain_l * 0.88,
             gain_r: gain_r * 0.88,
+            delay_send,
+            reverb_send,
             base_freq: 65.4063913 * pr,
+            target_freq: 65.4063913 * pr,
             amp_env: 1.0,
             amp_decay: exp_decay_coeff(0.09 + eff_decay * 0.45),
             pitch_env: 1.0,
             pitch_decay: exp_decay_coeff(0.04 + eff_decay * 0.18),
+            tone,
+        },
+        .Cowbell => Voice {
+            active: true,
+            track_idx: tid,
+            kind: .Cowbell,
+            gain_l: gain_l * 0.84,
+            gain_r: gain_r * 0.84,
+            delay_send,
+            reverb_send,
+            base_freq: 540.0 * pr,
+            target_freq: 540.0 * pr,
+            amp_env: 1.0,
+            amp_decay: exp_decay_coeff(0.045 + eff_decay * 0.24),
+            body_env: 1.0,
+            body_decay: exp_decay_coeff(0.012),
+            tone,
+        },
+        .Chord => Voice {
+            active: true,
+            track_idx: tid,
+            kind: .Chord,
+            gain_l: gain_l * 0.78,
+            gain_r: gain_r * 0.78,
+            delay_send,
+            reverb_send,
+            base_freq: 130.8127826 * pr,
+            target_freq: 130.8127826 * pr,
+            amp_env: 1.0,
+            amp_decay: exp_decay_coeff(0.11 + eff_decay * 0.55),
+            pitch_env: 1.0,
+            pitch_decay: exp_decay_coeff(0.05 + eff_decay * 0.22),
             tone,
         },
     }
@@ -264,8 +463,69 @@ priv fn svf_step(mut ic1eq: f64, mut ic2eq: f64, input: f64, cutoff_hz: f64, q: 
     (v2, v1, hp)
 }
 
+priv fn sample_voice_tick(mut v: Voice, samples: SampleBank) -> (f64, f64) {
+    let ti = v.track_idx.to_u64()
+    if ti == 255 {
+        let .Some(sd) = samples.preview else {
+            v.active = false
+            return (0.0, 0.0)
+        }
+        return sample_data_tick(mut v, sd)
+    }
+    if ti >= pattern.NUM_TRACKS {
+        v.active = false
+        return (0.0, 0.0)
+    }
+    let .Some(sd) = samples.slots[ti] else {
+        v.active = false
+        return (0.0, 0.0)
+    }
+    sample_data_tick(mut v, sd)
+}
+
+priv fn sample_data_tick(mut v: Voice, sd: SampleData) -> (f64, f64) {
+    let n = sd.len_frames()
+    if n == 0 {
+        v.active = false
+        return (0.0, 0.0)
+    }
+    let i0 = std.f64.floor(v.sample_pos).to_u64()
+    if i0 >= n {
+        v.active = false
+        return (0.0, 0.0)
+    }
+    let frac = v.sample_pos - i0.to_f64()
+    let i1 = if i0 + 1 < n { i0 + 1 } else { n - 1 }
+    let raw_l = sd.samples_l[i0].to_f64() * (1.0 - frac) + sd.samples_l[i1].to_f64() * frac
+    let raw_r = sd.samples_r[i0].to_f64() * (1.0 - frac) + sd.samples_r[i1].to_f64() * frac
+    v.sample_pos = v.sample_pos + v.sample_inc
+    v.age = v.age + 1
+
+    // Tone acts as a smooth 2-pole lowpass filter (500 Hz -> 18 kHz)
+    let (fl, fr) = if v.tone < 0.96 {
+        let fc = 450.0 * std.f64.exp2(v.tone * 5.3)
+        let (lpl, _, _) = svf_step(mut v.ic1eq, mut v.ic2eq, raw_l, fc, 0.9)
+        let (lpr, _, _) = svf_step(mut v.ic1eq_r, mut v.ic2eq_r, raw_r, fc, 0.9)
+        (lpl, lpr)
+    } else {
+        (raw_l, raw_r)
+    }
+
+    let env = v.amp_env
+    v.amp_env = v.amp_env * v.amp_decay
+    if v.amp_env < 0.0004 {
+        v.active = false
+    }
+    (fl * env, fr * env)
+}
+
 priv fn voice_tick(mut v: Voice, mut rng: Rng) -> f64 {
     if !v.active { return 0.0 }
+
+    // Smooth portamento glide toward target_freq when sliding
+    if v.glide_coeff > 0.0 {
+        v.base_freq = v.target_freq + (v.base_freq - v.target_freq) * v.glide_coeff
+    }
 
     let sample: f64 = match v.kind {
         .Kick => {
@@ -367,6 +627,41 @@ priv fn voice_tick(mut v: Voice, mut rng: Rng) -> f64 {
             v.pitch_env = v.pitch_env * v.pitch_decay
             std.f64.tanh(sig * 1.25)
         },
+        .Cowbell => {
+            // Classic TR-808 dual-square metallic cowbell (540 Hz + 800 Hz ratio 1.4815)
+            v.phase = v.phase + v.base_freq * INV_SR
+            if v.phase >= 1.0 { v.phase = v.phase - 1.0 }
+            v.phase2 = v.phase2 + (v.base_freq * 1.4815) * INV_SR
+            if v.phase2 >= 1.0 { v.phase2 = v.phase2 - 1.0 }
+            let sq1: f64 = if v.phase < 0.5 { 1.0 } else { -1.0 }
+            let sq2: f64 = if v.phase2 < 0.5 { 1.0 } else { -1.0 }
+            let raw = (sq1 + sq2) * 0.5
+            let (_, bp, _) = svf_step(mut v.ic1eq, mut v.ic2eq, raw, 950.0 + 800.0 * v.tone, 2.5)
+            let env = v.body_env * 0.65 + v.amp_env * 0.55
+            v.amp_env = v.amp_env * v.amp_decay
+            v.body_env = v.body_env * v.body_decay
+            std.f64.tanh(bp * env * 1.9)
+        },
+        .Chord => {
+            // Warm 4-note minor-7th dub/house chord stab through resonant SVF
+            let stack = 0.0
+            for k in 0..4u64 {
+                let f = v.base_freq * CHORD_RATIOS[k]
+                let ph = v.hat_phases[k] + f * INV_SR
+                if ph >= 1.0 { ph = ph - std.f64.floor(ph) }
+                v.hat_phases[k] = ph
+                let saw = 2.0 * ph - 1.0
+                let tri = 4.0 * std.f64.abs(ph - 0.5) - 1.0
+                stack = stack + (saw * 0.55 + tri * 0.45)
+            }
+            let cutoff = 240.0 + (380.0 + 3400.0 * v.tone) * (0.20 + 0.80 * v.pitch_env)
+            let (lp, _, _) = svf_step(mut v.ic1eq, mut v.ic2eq, stack * 0.35, cutoff, 1.85)
+            let attack = if v.age < 40 { (v.age + 1).to_f64() / 40.0 } else { 1.0 }
+            let sig = lp * v.amp_env * attack
+            v.amp_env = v.amp_env * v.amp_decay
+            v.pitch_env = v.pitch_env * v.pitch_decay
+            std.f64.tanh(sig * 1.2)
+        },
     }
 
     v.age = v.age + 1
@@ -384,24 +679,49 @@ priv fn voice_tick(mut v: Voice, mut rng: Rng) -> f64 {
     out
 }
 
-/// Renders interleaved stereo `f32` samples (`L, R, L, R, ...`) in-place with zero heap allocations.
+/// Renders interleaved stereo `f32` samples using default tempo & FX settings (zero heap allocations).
 pub fn Mixer.render_interleaved(mut m: Mixer, mut out_lr: [f32]) {
+    m.render_interleaved_fx(124, pattern.MasterFx {}, mut out_lr)
+}
+
+/// Renders interleaved stereo `f32` samples through the BPM-synced stereo delay, room reverb,
+/// master DJ filter, bitcrusher, and bus drive with zero heap allocations.
+pub fn Mixer.render_interleaved_fx(mut m: Mixer, bpm: u16, fx: pattern.MasterFx, mut out_lr: [f32]) {
     let frames = out_lr.len() / 2
     let pk_l: f64 = m.peak_l.to_f64()
     let pk_r: f64 = m.peak_r.to_f64()
+    let delay_n = delay_samples_for(bpm, fx.delay_div)
 
     for fi in 0..frames {
         let sum_l = 0.0
         let sum_r = 0.0
+        let dly_l = 0.0
+        let dly_r = 0.0
+        let rev_l = 0.0
+        let rev_r = 0.0
+
         for vi in 0..MAX_VOICES {
-            if m.voices[vi].active {
+            if !m.voices[vi].active { continue }
+            let (vl, vr) = if m.voices[vi].is_sample {
+                let (sl, sr) = sample_voice_tick(mut m.voices[vi], m.samples)
+                (sl * m.voices[vi].gain_l, sr * m.voices[vi].gain_r)
+            } else {
                 let s = voice_tick(mut m.voices[vi], mut m.rng)
-                sum_l = sum_l + s * m.voices[vi].gain_l
-                sum_r = sum_r + s * m.voices[vi].gain_r
+                (s * m.voices[vi].gain_l, s * m.voices[vi].gain_r)
+            }
+            sum_l = sum_l + vl
+            sum_r = sum_r + vr
+            if m.voices[vi].delay_send > 0.0 {
+                dly_l = dly_l + vl * m.voices[vi].delay_send
+                dly_r = dly_r + vr * m.voices[vi].delay_send
+            }
+            if m.voices[vi].reverb_send > 0.0 {
+                rev_l = rev_l + vl * m.voices[vi].reverb_send
+                rev_r = rev_r + vr * m.voices[vi].reverb_send
             }
         }
-        let out_l = std.f64.tanh(sum_l * 0.85) * 0.96
-        let out_r = std.f64.tanh(sum_r * 0.85) * 0.96
+
+        let (out_l, out_r) = m.fx_bus.process(sum_l, sum_r, dly_l, dly_r, rev_l, rev_r, delay_n, fx)
         out_lr[fi * 2] = out_l.to_f32()
         out_lr[fi * 2 + 1] = out_r.to_f32()
 

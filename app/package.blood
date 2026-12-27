@@ -7,9 +7,12 @@ Package {
         Dep { name: "pattern" }
         Dep { name: "codec" }
         Dep { name: "synth" }
+        Dep { name: "sample" }
         Dep { name: "sequencer" }
         Dep { name: "bounce" }
         Dep { name: "coreaudio", allow_ffi: true }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }

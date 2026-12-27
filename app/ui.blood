@@ -1,5 +1,21 @@
 namespace takt
 
+/// Left-panel hardware page (`SND` Track Sound, `FX` Sends & Space, `BUS` Master FX & Source).
+@derive(Copy, Eq, Show)
+pub enum LeftTab {
+    Sound,
+    Sends,
+    Master,
+}
+
+pub fn LeftTab.next(t: LeftTab) -> LeftTab {
+    match t {
+        .Sound => .Sends,
+        .Sends => .Master,
+        .Master => .Sound,
+    }
+}
+
 /// UI messages routed by `pkg/tui` clicks, buttons, and audio-thread wake ticks.
 @derive(Copy, Eq, Show)
 pub enum UiMsg {
@@ -12,6 +28,13 @@ pub enum UiMsg {
     ToggleSolo { track: u8 },
     ClickStep { track: u8, step: u8 },
     SelectParam { param: pattern.ParamFocus },
+    SelectLeftTab { tab: LeftTab },
+    ToggleSlide,
+    CycleVoice,
+    OpenSamplePicker,
+    CloseSamplePicker,
+    PickSample { idx: u64 },
+    ClearTrackSample,
     ToggleHelp,
     CloseHelp,
 }
@@ -22,6 +45,7 @@ pub struct AppState {
     pub cursor_track: u64 = 0
     pub cursor_step: u64 = 0
     pub page: u8 = 0
+    pub left_tab: LeftTab = LeftTab.Sound
     pub param_focus: pattern.ParamFocus = pattern.ParamFocus.StepPitch
     pub playing: bool = false
     pub display_step: u64 = 0
@@ -30,12 +54,22 @@ pub struct AppState {
     pub scope: sequencer.ScopeSnapshot = sequencer.ScopeSnapshot {}
     pub audio_status: u64 = 0
     pub show_help: bool = false
+    pub show_picker: bool = false
+    pub picker_dir: str = "."
+    pub picker_query: str = ""
+    pub picker_files: Vec<str> = []
+    pub picker_matches: Vec<u64> = []
+    pub picker_cursor: u64 = 0
     pub file_path: str = "takt.toml"
-    pub status_msg: str = "Ready · Space to play, x to toggle step, ? for help"
+    pub status_msg: str = "Ready · Space play, x step, t FX/Bus, L samples, ? help"
     pub dirty_save: bool = false
     pub pending_cmds: Vec<sequencer.AudioCmd> = []
     pub pending_save: bool = false
     pub pending_bounce: bool = false
+    pub pending_scan_samples: bool = false
+    pub pending_load_sample: Option<(u8, str)> = .None
+    pub pending_audition_sample: Option<str> = .None
+    pub pending_sync_bank_samples: bool = false
 }
 
 pub fn AppState.new(move project: pattern.Project, file_path: str) -> AppState {
@@ -63,6 +97,51 @@ priv fn AppState.sync_page_to_cursor(mut s: AppState) {
     s.page = if s.cursor_step >= pattern.PAGE_STEPS { 1u8 } else { 0u8 }
 }
 
+priv fn AppState.sync_left_tab_to_param(mut s: AppState) {
+    match s.param_focus {
+        .TrackVol | .TrackTune | .TrackDecay | .TrackTone | .TrackPan => { s.left_tab = .Sound },
+        .TrackDelay | .TrackReverb | .FxDelayDiv | .FxDelayFeedback | .FxReverbSize => { s.left_tab = .Sends },
+        .FxFilter | .FxDrive | .FxCrush => { s.left_tab = .Master },
+        _ => (),
+    }
+}
+
+/// Re-ranks `s.picker_files` against `s.picker_query` using `pkg/fuzzy`.
+pub fn refresh_picker_matches(mut s: AppState) {
+    s.picker_matches.clear()
+    let m = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+    let ranked = m.rank_lines(s.picker_query, s.picker_files.view_of(), 64, fuzzy.QueryMode.Fuzzy)
+    for r in ranked {
+        s.picker_matches.push(r.index)
+    }
+    if s.picker_matches.len() == 0 {
+        s.picker_cursor = 0
+    } else if s.picker_cursor >= s.picker_matches.len() {
+        s.picker_cursor = s.picker_matches.len() - 1
+    }
+}
+
+priv fn queue_picker_audition(mut s: AppState) {
+    if s.picker_matches.len() == 0 || s.picker_cursor >= s.picker_matches.len() { return }
+    let file_idx = s.picker_matches[s.picker_cursor]
+    if file_idx < s.picker_files.len() {
+        s.pending_audition_sample = .Some(s.picker_files[file_idx].clone())
+    }
+}
+
+priv fn apply_picker_selection(mut s: AppState, match_idx: u64) {
+    if match_idx >= s.picker_matches.len() { return }
+    let file_idx = s.picker_matches[match_idx]
+    if file_idx >= s.picker_files.len() { return }
+    let path = s.picker_files[file_idx].clone()
+    let bi = s.active_bank_idx()
+    s.project.banks[bi].tracks[s.cursor_track].sample_path = path.clone()
+    s.notify_pattern_changed()
+    s.pending_load_sample = .Some((s.cursor_track.to_u8(), path.clone()))
+    s.show_picker = false
+    s.status_msg = "Loading $path..."
+}
+
 /// Handles a routed widget message or audio tick.
 pub fn handle_ui_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
     match msg {
@@ -79,6 +158,7 @@ pub fn handle_ui_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
                 let bi = s.active_bank_idx()
                 let bpm = s.project.banks[bi].bpm
                 s.pending_cmds.push(sequencer.AudioCmd.SetPattern { pattern: s.project.banks[bi].clone() })
+                s.pending_sync_bank_samples = true
                 let bn = pattern.bank_name(bank)
                 s.status_msg = "Bank $bn · ${bpm} BPM"
             }
@@ -96,7 +176,9 @@ pub fn handle_ui_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             if ti < pattern.NUM_TRACKS {
                 s.cursor_track = ti
                 s.pending_cmds.push(sequencer.AudioCmd.PreviewTrack { track })
-                let nm = s.project.banks[s.active_bank_idx()].tracks[ti].kind.label()
+                let bi = s.active_bank_idx()
+                let sp = s.project.banks[bi].tracks[ti].sample_path.clone()
+                let nm = if sp.len() > 0 { sample_basename(sp) } else { s.project.banks[bi].tracks[ti].kind.label() }
                 s.status_msg = "Audition $nm"
             }
             tui.Action.Redraw
@@ -146,10 +228,77 @@ pub fn handle_ui_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
         },
         .SelectParam { param } => {
             s.param_focus = param
+            s.sync_left_tab_to_param()
             s.status_msg = "Param: ${param.label()} (+/- to adjust)"
             tui.Action.Redraw
         },
+        .SelectLeftTab { tab } => {
+            s.left_tab = tab
+            s.status_msg = match tab {
+                .Sound => "Track Sound (VOL/TUNE/DECAY/TONE/PAN)",
+                .Sends => "FX Sends & Space (DELAY/REVERB/SYNC/FDBK/ROOM)",
+                .Master => "Master Bus & Voice (FILTER/DRIVE/CRUSH/ENGINE/SAMPLE)",
+            }
+            tui.Action.Redraw
+        },
+        .ToggleSlide => {
+            let bi = s.active_bank_idx()
+            let cur = s.project.banks[bi].tracks[s.cursor_track].steps[s.cursor_step]
+            let next_sl = !cur.slide
+            s.project.banks[bi].tracks[s.cursor_track].steps[s.cursor_step] = pattern.Step {
+                active: if next_sl { true } else { cur.active },
+                slide: next_sl,
+                ..cur
+            }
+            s.notify_pattern_changed()
+            s.status_msg = "Step ${s.cursor_step + 1} slide ${if next_sl { "ON" } else { "off" }}"
+            tui.Action.Redraw
+        },
+        .CycleVoice => {
+            let bi = s.active_bank_idx()
+            let next_k = s.project.banks[bi].tracks[s.cursor_track].kind.next()
+            s.project.banks[bi].tracks[s.cursor_track].kind = next_k
+            // Clear sample when cycling synth voice so the new synth is immediately audible.
+            let had_sample = s.project.banks[bi].tracks[s.cursor_track].sample_path.len() > 0
+            if had_sample {
+                s.project.banks[bi].tracks[s.cursor_track].sample_path = ""
+                s.pending_cmds.push(sequencer.AudioCmd.SetSample { track: s.cursor_track.to_u8(), sample: .None })
+            }
+            s.notify_pattern_changed()
+            s.pending_cmds.push(sequencer.AudioCmd.PreviewTrack { track: s.cursor_track.to_u8() })
+            s.status_msg = "Track ${s.cursor_track + 1} voice -> ${next_k.label()} (${next_k.short_name()})"
+            tui.Action.Redraw
+        },
+        .OpenSamplePicker => {
+            s.show_help = false
+            s.show_picker = true
+            s.picker_query = ""
+            s.picker_cursor = 0
+            refresh_picker_matches(mut s)
+            s.pending_scan_samples = true
+            s.status_msg = "Browse .flac samples (type to filter, arrows audition, Enter loads)"
+            tui.Action.Redraw
+        },
+        .CloseSamplePicker => {
+            s.show_picker = false
+            tui.Action.Redraw
+        },
+        .PickSample { idx } => {
+            apply_picker_selection(mut s, idx)
+            tui.Action.Redraw
+        },
+        .ClearTrackSample => {
+            let bi = s.active_bank_idx()
+            s.project.banks[bi].tracks[s.cursor_track].sample_path = ""
+            s.pending_cmds.push(sequencer.AudioCmd.SetSample { track: s.cursor_track.to_u8(), sample: .None })
+            s.notify_pattern_changed()
+            s.show_picker = false
+            let nm = s.project.banks[bi].tracks[s.cursor_track].kind.label()
+            s.status_msg = "Track ${s.cursor_track + 1} reverted to synth ($nm)"
+            tui.Action.Redraw
+        },
         .ToggleHelp => {
+            s.show_picker = false
             s.show_help = !s.show_help
             tui.Action.Redraw
         },
@@ -158,6 +307,67 @@ pub fn handle_ui_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             tui.Action.Redraw
         },
     }
+}
+
+priv fn pop_last_ascii(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return "" }
+    let prev = s.floor_char_boundary(n - 1)
+    let sub: view str = s[0..prev]
+    sub.to_owned()
+}
+
+priv fn handle_picker_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        s.show_picker = false
+        return tui.Action.Redraw
+    }
+    if (mods & terminal.MOD_CTRL) != 0 && (code == 'x' || code == 'X') {
+        return handle_ui_msg(mut s, UiMsg.ClearTrackSample)
+    }
+    if code == terminal.KEY_ENTER {
+        if s.picker_matches.len() > 0 {
+            apply_picker_selection(mut s, s.picker_cursor)
+        } else {
+            s.show_picker = false
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_UP || ((mods & terminal.MOD_CTRL) != 0 && (code == 'p' || code == 'k')) {
+        let n = s.picker_matches.len()
+        if n > 0 {
+            s.picker_cursor = if s.picker_cursor == 0 { n - 1 } else { s.picker_cursor - 1 }
+            queue_picker_audition(mut s)
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DOWN || ((mods & terminal.MOD_CTRL) != 0 && (code == 'n' || code == 'j')) {
+        let n = s.picker_matches.len()
+        if n > 0 {
+            s.picker_cursor = (s.picker_cursor + 1) % n
+            queue_picker_audition(mut s)
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE {
+        if s.picker_query.len() > 0 {
+            s.picker_query = pop_last_ascii(s.picker_query)
+            s.picker_cursor = 0
+            refresh_picker_matches(mut s)
+        }
+        return tui.Action.Redraw
+    }
+    // Printable ASCII filter characters
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0 && code >= 32 && code <= 126 {
+        let b = std.bytes.Bytes.with_capacity(s.picker_query.len() + 1)
+        b.push_str(s.picker_query)
+        b.push_byte(code.to_u8())
+        s.picker_query = try { b.to_str()? } catch { std.Malformed { .. } => s.picker_query.clone() }
+        s.picker_cursor = 0
+        refresh_picker_matches(mut s)
+        return tui.Action.Redraw
+    }
+    tui.Action.None
 }
 
 /// Handles raw terminal keyboard events for fast hardware-like sequencing.
@@ -174,6 +384,10 @@ pub fn handle_key_event(mut s: AppState, ev: terminal.Event) -> tui.Action {
 
     if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C' || code == 3) {
         return tui.Action.Quit
+    }
+
+    if s.show_picker {
+        return handle_picker_key(mut s, code, mods)
     }
 
     if s.show_help {
@@ -230,10 +444,33 @@ pub fn handle_key_event(mut s: AppState, ev: terminal.Event) -> tui.Action {
         s.status_msg = "Step ${s.cursor_step + 1} velocity ${next.velocity}"
         return tui.Action.Redraw
     }
+    if code == 'V' { return handle_ui_msg(mut s, UiMsg.CycleVoice) }
+    if code == 'S' { return handle_ui_msg(mut s, UiMsg.ToggleSlide) }
+    if code == 'L' { return handle_ui_msg(mut s, UiMsg.OpenSamplePicker) }
+    if code == 't' { return handle_ui_msg(mut s, UiMsg.SelectLeftTab { tab: s.left_tab.next() }) }
+
     if code == 'p' {
         s.pending_cmds.push(sequencer.AudioCmd.PreviewTrack { track: s.cursor_track.to_u8() })
-        let nm = s.project.banks[s.active_bank_idx()].tracks[s.cursor_track].kind.label()
+        let bi = s.active_bank_idx()
+        let sp = s.project.banks[bi].tracks[s.cursor_track].sample_path.clone()
+        let nm = if sp.len() > 0 { sample_basename(sp) } else { s.project.banks[bi].tracks[s.cursor_track].kind.label() }
         s.status_msg = "Audition $nm"
+        return tui.Action.Redraw
+    }
+
+    // Live DJ master filter performance controls: ( LPF down, ) HPF up, \ snap flat
+    if code == '(' || code == ')' || code == '\\' {
+        let bi = s.active_bank_idx()
+        let nf: i8 = if code == '\\' {
+            0
+        } else if code == '(' {
+            pattern.clamp_i64(s.project.banks[bi].fx.filter.to_i64() - 4, -64, 64).to_i8()
+        } else {
+            pattern.clamp_i64(s.project.banks[bi].fx.filter.to_i64() + 4, -64, 64).to_i8()
+        }
+        s.project.banks[bi].fx.filter = nf
+        s.notify_pattern_changed()
+        s.status_msg = "DJ Filter ${fmt_filter(nf)}"
         return tui.Action.Redraw
     }
 
@@ -306,11 +543,13 @@ pub fn handle_key_event(mut s: AppState, ev: terminal.Event) -> tui.Action {
 
     if code == 'f' {
         s.param_focus = s.param_focus.next()
+        s.sync_left_tab_to_param()
         s.status_msg = "Param: ${s.param_focus.label()} (+/- to adjust)"
         return tui.Action.Redraw
     }
     if code == 'F' {
         s.param_focus = s.param_focus.prev()
+        s.sync_left_tab_to_param()
         s.status_msg = "Param: ${s.param_focus.label()} (+/- to adjust)"
         return tui.Action.Redraw
     }
@@ -449,9 +688,38 @@ priv fn fmt_pan(pan: i8) -> str {
     }
 }
 
+priv fn fmt_filter(f: i8) -> str {
+    if f == 0 {
+        "FLAT"
+    } else if f < 0 {
+        "LP ${0 - f.to_i64()}"
+    } else {
+        "HP ${f.to_i64()}"
+    }
+}
+
+priv fn sample_basename(path: str) -> str {
+    let b: [u8] = path
+    let last_sep: u64 = 0
+    let found = false
+    for i in 0..b.len() {
+        if b[i] == '/' {
+            last_sep = i + 1
+            found = true
+        }
+    }
+    if found && last_sep < path.len() {
+        let sub: view str = path[last_sep..]
+        sub.to_owned()
+    } else {
+        path.clone()
+    }
+}
+
 @derive(Copy)
 priv struct Layout {
     cols: u16
+    rows: u16
     transport: u16
     pad_w: u16
     pad_h: u16
@@ -466,7 +734,6 @@ priv struct Layout {
 
 /// Requires at least 66 × 22. Width and height scale independently.
 priv fn layout(cols: u16, rows: u16) -> Layout {
-    // Two margins, 13 track columns, and either 15 gaps or just three beat gaps.
     let gap: u16 = if cols >= 78 { 1 } else { 0 }
     let available = cols - 18 - gap * 12
     let pad_w = std.num.min(available / 16, 8u16)
@@ -475,11 +742,10 @@ priv fn layout(cols: u16, rows: u16) -> Layout {
     let pad_h: u16 = if rows >= 32 { 2 } else { 1 }
     let transport: u16 = if cols >= 96 && rows >= 34 { 3 } else { 1 }
     let rules = std.num.min(rows - 21, 3u16)
-    // One ruler, six inspector rows and two footer rows.
     let scope_h = std.num.min(rows - transport - rules - 8 * pad_h - 9, 9u16)
     let left = (cols - 3) / 2
     Layout {
-        cols, transport, pad_w, pad_h, gap, rules, scope_h, left,
+        cols, rows, transport, pad_w, pad_h, gap, rules, scope_h, left,
         right: cols - 3 - left,
         beat_gap: 1 + extra,
         margin: 1 + (spare - extra * 3) / 2,
@@ -505,7 +771,8 @@ pub fn draw_app(s: AppState, mut v: tui.View<UiMsg>) {
         v.divider(foreground: c_border(), border: .Thick)
         draw_controls(s, l, mut v)
         draw_footer(s, l, mut v)
-        if s.show_help { draw_help(mut v) }
+        if s.show_picker { draw_sample_picker(s, l, mut v) }
+        else if s.show_help { draw_help(l, mut v) }
     }
 }
 
@@ -565,6 +832,9 @@ priv fn draw_transport(s: AppState, l: Layout, mut v: tui.View<UiMsg>) {
         transport_button(mut v, "page_btn", if s.page == 0 { "P1" } else { "P2" }, 4, l.transport,
             if s.page == 1 { c_cyan() } else { c_pad() },
             if s.page == 1 { c_dark_ink() } else { c_ink() }, .TogglePage)
+        if !tight && pat.fx.filter != 0 {
+            v.text(fmt_filter(pat.fx.filter), foreground: c_cyan(), bold: true)
+        }
         v.spacer(.Fill, .fixed(1))
         let bar = pad2(s.display_step / 16 + 1)
         v.text(if tight { "B$bar" } else { "BAR $bar" }, foreground: c_muted())
@@ -607,12 +877,14 @@ priv fn draw_grid(s: AppState, l: Layout, mut v: tui.View<UiMsg>) {
         let row_bg = if selected { c_row_sel() } else if ti % 2 == 1 { c_row_alt() } else { c_bg() }
         let tr: view pattern.Track = pat.tracks[ti]
         let play_step = tr.active_step_for(s.display_step)
+        let is_sample = tr.sample_path.len() > 0
         v.row_keyed("trk_$ti", width: .Fill, height: .fixed(l.pad_h), background: row_bg) { v =>
             v.spacer(.fixed(l.margin), .fixed(1))
             let marker = if selected { "▸" } else { " " }
-            let label_fg = if !audible { c_dim() } else if selected { c_amber() } else { c_ink() }
+            let code_tag = if is_sample { "SP" } else { tr.kind.short_name() }
+            let label_fg = if !audible { c_dim() } else if selected { c_amber() } else if is_sample { c_cyan() } else { c_ink() }
             v.box_keyed("sel", width: .fixed(6), height: .Fill) { v =>
-                v.text("$marker${ti + 1} ${tr.kind.short_name()} ", foreground: label_fg, bold: true)
+                v.text("$marker${ti + 1} $code_tag ", foreground: label_fg, bold: true)
             }
             v.on_click(UiMsg.SelectTrack { track: ti.to_u8() })
             v.box_keyed("mute", width: .fixed(2), height: .Fill) { v =>
@@ -661,6 +933,7 @@ priv fn draw_pad(
     let ink = if hit { c_dark_ink() } else if cursor { c_ink() } else if lit { c_amber() } else { c_dim() }
     let mark = if !in_len && !cursor { " " }
         else if !hit { if lit { "┼" } else { "·" } }
+        else if st.slide { "~" }
         else if st.has_plock() { if st.velocity >= 115 { "◆" } else { "◈" } }
         else if st.velocity >= 115 { "█" }
         else if st.velocity < 75 { "▪" }
@@ -721,8 +994,6 @@ priv fn draw_meter(mut v: tui.View<UiMsg>, label: str, peak: u16, width: u16, he
     }
 }
 
-/// Plot signed samples from oldest to newest. Join each point to the previous
-/// one at half-cell resolution so transients survive narrow scopes.
 priv fn scope_rows(snap: sequencer.ScopeSnapshot, width: u64, height: u64) -> Vec<str> {
     let rows: Vec<str> = []
     for _ in 0..height { rows.push(std.text.with_capacity(width * 3)) }
@@ -763,25 +1034,69 @@ priv fn scope_y(sample: f64, height: u64) -> u64 {
     ((1.0 - std.f64.clamp(sample, -1.0, 1.0)) * (height * 2 - 1).to_f64() * 0.5 + 0.5).to_u64()
 }
 
+priv fn tab_pill(mut v: tui.View<UiMsg>, key: str, label: str, active: bool, target: LeftTab) {
+    v.box_keyed(key, height: .fixed(1), background: if active { c_amber() } else { c_pad() }, padding: .x(1)) { v =>
+        v.text(label, foreground: if active { c_dark_ink() } else { c_muted() }, bold: active)
+    }
+    v.on_click(UiMsg.SelectLeftTab { tab: target })
+}
+
 priv fn draw_controls(s: AppState, l: Layout, mut v: tui.View<UiMsg>) {
-    let tr: view pattern.Track = s.active_pattern().tracks[s.cursor_track]
+    let pat = s.active_pattern()
+    let tr: view pattern.Track = pat.tracks[s.cursor_track]
     let step = tr.steps[s.cursor_step]
     let focus = s.param_focus
+    let fx = pat.fx
+
     v.row(width: .Fill, height: .fixed(6), padding: .x(1)) { v =>
         v.col(width: .fixed(l.left), height: .Fill) { v =>
-            v.row(width: .Fill, height: .fixed(1)) { v =>
-                let title = if l.left >= 36 { "TRACK SOUND" } else { "TRACK" }
-                v.text("$title  ${s.cursor_track + 1} · ${tr.kind.label()}", foreground: c_amber(), bold: true)
-                v.spacer(.Fill, .fixed(1))
-                let len = if tr.euclid_pulses > 0 { "E(${tr.euclid_pulses}/${tr.length})" } else { "LEN ${pad2(tr.length.to_u64())}" }
-                v.text("$len ", foreground: if tr.length != 16 || tr.euclid_pulses > 0 { c_cyan() } else { c_muted() })
+            // Compact tabbed header fits even at 66x22 (`l.left == 31`)
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                tab_pill(mut v, "tab_snd", "SND", s.left_tab is .Sound, .Sound)
+                tab_pill(mut v, "tab_fx", "FX", s.left_tab is .Sends, .Sends)
+                tab_pill(mut v, "tab_bus", "BUS", s.left_tab is .Master, .Master)
+                let hdr_right = if tr.sample_path.len() > 0 {
+                    "SMP:${sample_basename(tr.sample_path)}"
+                } else {
+                    "${s.cursor_track + 1}·${tr.kind.label()}"
+                }
+                v.text_untrusted("$hdr_right ", width: .Fill, align: .End, foreground: if tr.sample_path.len() > 0 { c_cyan() } else { c_amber() }, bold: true)
             }
             let w = l.left.to_u64()
-            draw_fader(mut v, w, focus, .TrackVol, "p_vol", "VOL", "${tr.volume}", tr.volume.to_i64(), 0, 100)
-            draw_fader(mut v, w, focus, .TrackTune, "p_tun", "TUNE", "${fmt_signed(tr.tune.to_i64())}st", tr.tune.to_i64(), -12, 12)
-            draw_fader(mut v, w, focus, .TrackDecay, "p_dec", "DECAY", "${tr.decay}", tr.decay.to_i64(), 10, 100)
-            draw_fader(mut v, w, focus, .TrackTone, "p_ton", "TONE", "${tr.tone}", tr.tone.to_i64(), 0, 100)
-            draw_fader(mut v, w, focus, .TrackPan, "p_pan", "PAN", fmt_pan(tr.pan), tr.pan.to_i64(), -64, 64)
+            match s.left_tab {
+                .Sound => {
+                    draw_fader(mut v, w, focus, .TrackVol, "p_vol", "VOL", "${tr.volume}", tr.volume.to_i64(), 0, 100)
+                    draw_fader(mut v, w, focus, .TrackTune, "p_tun", "TUNE", "${fmt_signed(tr.tune.to_i64())}st", tr.tune.to_i64(), -12, 12)
+                    draw_fader(mut v, w, focus, .TrackDecay, "p_dec", "DECAY", "${tr.decay}", tr.decay.to_i64(), 10, 100)
+                    draw_fader(mut v, w, focus, .TrackTone, "p_ton", "TONE", "${tr.tone}", tr.tone.to_i64(), 0, 100)
+                    draw_fader(mut v, w, focus, .TrackPan, "p_pan", "PAN", fmt_pan(tr.pan), tr.pan.to_i64(), -64, 64)
+                },
+                .Sends => {
+                    draw_fader(mut v, w, focus, .TrackDelay, "p_dly", "DELAY", "${tr.delay_send}%", tr.delay_send.to_i64(), 0, 100)
+                    draw_fader(mut v, w, focus, .TrackReverb, "p_rev", "REVERB", "${tr.reverb_send}%", tr.reverb_send.to_i64(), 0, 100)
+                    draw_fader(mut v, w, focus, .FxDelayDiv, "p_ddiv", "SYNC", pattern.delay_div_label(fx.delay_div), fx.delay_div.to_i64(), 1, 8)
+                    draw_fader(mut v, w, focus, .FxDelayFeedback, "p_dfb", "FDBK", "${fx.delay_feedback}%", fx.delay_feedback.to_i64(), 0, 88)
+                    draw_fader(mut v, w, focus, .FxReverbSize, "p_rsz", "ROOM", "${fx.reverb_size}%", fx.reverb_size.to_i64(), 10, 92)
+                },
+                .Master => {
+                    draw_fader(mut v, w, focus, .FxFilter, "p_flt", "FILTER", fmt_filter(fx.filter), fx.filter.to_i64(), -64, 64)
+                    draw_fader(mut v, w, focus, .FxDrive, "p_drv", "DRIVE", "${fx.drive}%", fx.drive.to_i64(), 0, 100)
+                    draw_fader(mut v, w, focus, .FxCrush, "p_crsh", "CRUSH", "${fx.crush}%", fx.crush.to_i64(), 0, 100)
+                    v.row_keyed("btn_voice", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
+                        v.text("V  ENG", foreground: c_muted(), width: .fixed(7))
+                        v.text("${tr.kind.label()} (${tr.kind.short_name()})", foreground: c_amber(), bold: true, width: .Fill)
+                        v.text("SWAP ", foreground: c_muted())
+                    }
+                    v.on_click(UiMsg.CycleVoice)
+                    v.row_keyed("btn_sample", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
+                        v.text("L  SMP", foreground: c_muted(), width: .fixed(7))
+                        let slbl = if tr.sample_path.len() > 0 { sample_basename(tr.sample_path) } else { "(built-in synth)" }
+                        v.text_untrusted(slbl, foreground: if tr.sample_path.len() > 0 { c_cyan() } else { c_muted() }, width: .Fill)
+                        v.text("LOAD ", foreground: c_muted())
+                    }
+                    v.on_click(UiMsg.OpenSamplePicker)
+                },
+            }
         }
         v.divider(foreground: c_border(), border: .Single, axis: .Vertical)
         v.col(width: .fixed(l.right), height: .Fill) { v =>
@@ -800,7 +1115,11 @@ priv fn draw_controls(s: AppState, l: Layout, mut v: tui.View<UiMsg>) {
             v.row(width: .Fill, height: .fixed(1), padding: .x(1), gap: 1) { v =>
                 v.text("v  VEL", foreground: c_muted(), width: .fixed(7))
                 v.progress(permille: (step.velocity.to_u64() * 1000 / 127).to_u16(), width: .Fill, foreground: c_muted(), track_color: c_sunken())
-                v.text("${step.velocity}", foreground: c_muted(), width: .fixed(6), align: .End)
+                v.text("${step.velocity}", foreground: c_muted(), width: .fixed(4), align: .End)
+                v.box_keyed("btn_slide", width: .fixed(6), height: .fixed(1), background: if step.slide { c_cyan() } else { c_pad() }) { v =>
+                    v.text(if step.slide { "~SLD" } else { "SLD" }, width: .Fill, align: .Center, foreground: if step.slide { c_dark_ink() } else { c_muted() }, bold: step.slide)
+                }
+                v.on_click(UiMsg.ToggleSlide)
             }
         }
     }
@@ -812,9 +1131,10 @@ priv fn draw_fader(
 ) {
     let focused = focus == target
     let locked = match target {
-        .StepPitch | .StepDecay => n != 0,
+        .StepPitch | .StepDecay | .FxFilter => n != 0,
         .StepProb => n != 100,
         .StepRatchet => n != 1,
+        .FxCrush => n > 0,
         _ => false,
     }
     let ink = if focused { c_amber() } else if locked { c_cyan() } else { c_ink() }
@@ -859,16 +1179,16 @@ priv fn draw_footer(s: AppState, l: Layout, mut v: tui.View<UiMsg>) {
     v.row(width: .Fill, height: .fixed(1), padding: .x(1), gap: 2) { v =>
         draw_hint(mut v, "Space", "Play")
         draw_hint(mut v, "x", "Step")
-        draw_hint(mut v, "v", "Vel")
+        draw_hint(mut v, "t", "FX")
         draw_hint(mut v, "f/F", "Param")
-        draw_hint(mut v, "+/-", "Adjust")
+        draw_hint(mut v, "+/-", "Val")
         if l.cols >= 116 {
-            draw_hint(mut v, "[/]", "BPM")
-            draw_hint(mut v, "A-D", "Bank")
+            draw_hint(mut v, "(/)/\\", "Filter")
+            draw_hint(mut v, "V", "Voice")
         }
         if l.cols >= 96 {
-            draw_hint(mut v, "r", "Ratchet")
-            draw_hint(mut v, "0", "Clear")
+            draw_hint(mut v, "L", "Sample")
+            draw_hint(mut v, "S", "Slide")
         }
         if l.cols >= 78 {
             draw_hint(mut v, "w", "Save")
@@ -879,11 +1199,72 @@ priv fn draw_footer(s: AppState, l: Layout, mut v: tui.View<UiMsg>) {
     }
 }
 
-priv fn draw_help(mut v: tui.View<UiMsg>) {
+priv fn draw_sample_picker(s: AppState, l: Layout, mut v: tui.View<UiMsg>) {
+    let ow = std.num.min(l.cols - 4, 62u16)
+    let oh = std.num.min(l.rows - 4, 18u16)
+    let list_rows = if oh > 8 { (oh - 7).to_u64() } else { 2u64 }
+    let n_match = s.picker_matches.len()
+    let win_start = if s.picker_cursor >= list_rows { s.picker_cursor - list_rows + 1 } else { 0u64 }
+
+    v.overlay(
+        "sample_modal",
+        width: .fixed(ow),
+        height: .fixed(oh),
+        background: c_raised(),
+        border: .Rounded,
+        border_color: c_cyan(),
+        padding: .xy(2, 1),
+        anchor: .Center,
+        backdrop: true,
+        backdrop_alpha: 160,
+    ) { v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text("LOAD .FLAC SAMPLE · TRACK ${s.cursor_track + 1}", foreground: c_cyan(), bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.box_keyed("btn_clear_smp", height: .fixed(1), background: c_pad(), padding: .x(1)) { v =>
+                v.text("Use Synth", foreground: c_amber(), bold: true)
+            }
+            v.on_click(UiMsg.ClearTrackSample)
+        }
+        v.divider(foreground: c_border(), border: .Single)
+        v.row(width: .Fill, height: .fixed(1), background: c_sunken(), padding: .x(1), gap: 1) { v =>
+            v.text("Filter:", foreground: c_muted())
+            let qtxt = if s.picker_query.len() == 0 { "(type to fuzzy search .flac)" } else { s.picker_query.clone() }
+            v.text_untrusted(qtxt, foreground: if s.picker_query.len() == 0 { c_dim() } else { c_ink() }, width: .Fill)
+            v.text("${n_match}/${s.picker_files.len()}", foreground: c_muted())
+        }
+        v.col(width: .Fill, height: .fixed(list_rows.to_u16())) { v =>
+            if n_match == 0 {
+                v.text_untrusted("No matching .flac files in ${s.picker_dir}", foreground: c_muted())
+            } else {
+                for row_i in 0..list_rows {
+                    let mi = win_start + row_i
+                    if mi >= n_match { break }
+                    let fi = s.picker_matches[mi]
+                    if fi >= s.picker_files.len() { continue }
+                    let sel = mi == s.picker_cursor
+                    let p = s.picker_files[fi].clone()
+                    v.row_keyed("smp_$row_i", width: .Fill, height: .fixed(1), background: if sel { c_pad_cursor() } else { c_raised() }) { v =>
+                        v.text(if sel { "▸ " } else { "  " }, foreground: c_cyan(), bold: sel)
+                        v.text_untrusted(p, foreground: if sel { c_ink() } else { c_muted() }, width: .Fill, bold: sel)
+                    }
+                    v.on_click(UiMsg.PickSample { idx: mi })
+                }
+            }
+        }
+        v.spacer(.Fill, .Fill)
+        v.text("↑/↓ audition · Enter load · Ctrl-X synth · Esc close", foreground: c_muted())
+    }
+    v.on_backdrop_click(UiMsg.CloseSamplePicker)
+}
+
+priv fn draw_help(l: Layout, mut v: tui.View<UiMsg>) {
+    let ow = std.num.min(l.cols - 2, 62u16)
+    let oh = std.num.min(l.rows - 2, 20u16)
     v.overlay(
         "help_modal",
-        width: .fixed(64),
-        height: .fixed(20),
+        width: .fixed(ow),
+        height: .fixed(oh),
         background: c_raised(),
         border: .Rounded,
         border_color: c_amber(),
@@ -894,18 +1275,18 @@ priv fn draw_help(mut v: tui.View<UiMsg>) {
     ) { v =>
         v.text("TAKT · CONTROLS", foreground: c_amber(), bold: true)
         v.divider(foreground: c_border(), border: .Single)
-        v.text("h/j/k/l or Arrows   Move cursor (or click any pad)", foreground: c_ink())
-        v.text("Space               Play / Stop transport", foreground: c_ink())
-        v.text("x / Enter           Toggle step · v Cycle velocity", foreground: c_ink())
-        v.text("p                   Audition selected drum voice", foreground: c_ink())
-        v.text("1-8 / m / s         Quick mute / Mute / Solo track", foreground: c_ink())
-        v.text("< / >               Track length 1..32 (polyrhythm!)", foreground: c_ink())
-        v.text("Tab                 Switch step page (01-16 / 17-32)", foreground: c_ink())
-        v.text("e / E               Euclidean rhythm / Rotate hits", foreground: c_ink())
-        v.text("f/F  +/-  r  0      Param / Adjust / Ratchet / Clear", foreground: c_ink())
-        v.text("[ / ]  { / }        Tempo ±1 / ±5 BPM · , / . Swing", foreground: c_ink())
-        v.text("A / B / C / D       Switch pattern bank · R Reset bar", foreground: c_ink())
-        v.text("w / b / c           Save TOML / Bounce FLAC / Clear track", foreground: c_ink())
+        v.text("h/j/k/l / Arrows  Move cursor (or click any pad)", foreground: c_ink())
+        v.text("Space / x / v     Play · Toggle step · Cycle velocity", foreground: c_ink())
+        v.text("S / r / 0         Acid slide · Ratchet 1-4x · Clear", foreground: c_ink())
+        v.text("p / V / L         Audition · Swap synth · Load .flac", foreground: c_ink())
+        v.text("t / f,F / +,-     Sound/FX/Bus tab · Param · Adjust", foreground: c_ink())
+        v.text("( / ) / \\         Live DJ filter LPF/HPF · Snap flat", foreground: c_ink())
+        v.text("1-8 / m / s       Quick mute · Mute · Solo track", foreground: c_ink())
+        v.text("< / > / Tab       Track length 1..32 · Page 1/2", foreground: c_ink())
+        v.text("e / E / c         Euclidean · Rotate · Clear track", foreground: c_ink())
+        v.text("[/]  {/}  ,/.     Tempo ±1/±5 BPM · Swing ±2%", foreground: c_ink())
+        v.text("A-D / R           Switch bank · Reset clock to bar 1", foreground: c_ink())
+        v.text("w / b             Save TOML · Bounce 4-bar FLAC", foreground: c_ink())
         v.spacer(.Fill, .Fill)
         v.text("Press Esc or ? to close", foreground: c_muted())
     }

@@ -214,3 +214,73 @@ test "scope preserves polarity across ring wrap and meters separate silence from
     assert terminal.cell_text(app.rt.grid, x, y) == "▀"
     assert terminal.cell_text(app.rt.grid, scope.right() - 1, scope.bottom() - 1) == "▄"
 }
+
+test "fx sends master bus tabs dj filter slide and voice swap pass layout audit" {
+    let s = AppState.new(pattern.Project.starter(), "takt.toml")
+    let app = tui.TestApp.new<UiMsg>(80, 24)
+
+    // Switch left panel to Sends (t), then Master Bus (t)
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: 't', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.left_tab == LeftTab.Sends
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+    frame_ok(app)
+    assert app.contains("DELAY") && app.contains("REVERB") && app.contains("SYNC")
+
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: 't', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.left_tab == LeftTab.Master
+    // Live DJ filter sweep down, then snap flat
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: '(', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.active_pattern().fx.filter == -4
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+    frame_ok(app)
+    assert app.contains("FILTER") && app.contains("LP 4") && app.contains("DRIVE") && app.contains("CRUSH")
+
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: '\\', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.active_pattern().fx.filter == 0
+
+    // Toggle acid slide (S) and swap synth voice (V)
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: 'S', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.active_pattern().tracks[0].steps[0].slide
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: 'V', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.active_pattern().tracks[0].kind == pattern.VoiceKind.Snare
+}
+
+test "sample picker filters flac files via fuzzy search auditions and loads track sample" {
+    let s = AppState.new(pattern.Project.starter(), "takt.toml")
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: 'L', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.show_picker && s.pending_scan_samples
+    s.pending_scan_samples = false
+    s.picker_files = [
+        "samples/808_kick.flac",
+        "samples/909_snare.flac",
+        "samples/dub_chord.flac",
+    ]
+    refresh_picker_matches(mut s)
+    assert s.picker_matches.len() == 3
+
+    // Render picker overlay at both compact (66x22) and standard (90x26) viewports
+    let app66 = tui.TestApp.new<UiMsg>(66, 22)
+    let _ = app66.draw { mut v => draw_app(s, mut v) }
+    frame_ok(app66)
+    assert app66.contains("LOAD .FLAC SAMPLE")
+
+    // Type "ch" to fuzzy-filter down to dub_chord.flac
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: 'c', mods: 0, kind: terminal.KEY_PRESS })
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: 'h', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.picker_matches.len() == 1
+    assert s.picker_files[s.picker_matches[0]] == "samples/dub_chord.flac"
+
+    // Arrow down auditions the highlighted sample
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS })
+    assert s.pending_audition_sample == .Some("samples/dub_chord.flac")
+
+    // Enter commits the sample to track 0 and closes the picker
+    let _ = handle_key_event(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS })
+    assert !s.show_picker
+    assert s.active_pattern().tracks[0].sample_path == "samples/dub_chord.flac"
+    assert s.pending_load_sample == .Some((0u8, "samples/dub_chord.flac"))
+
+    // Clearing reverts track back to synth
+    let _ = handle_ui_msg(mut s, UiMsg.ClearTrackSample)
+    assert s.active_pattern().tracks[0].sample_path == ""
+}

@@ -20,6 +20,8 @@ pub enum VoiceKind {
     Tom,
     Rim,
     Bass,
+    Cowbell,
+    Chord,
 }
 
 pub fn VoiceKind.from_index(idx: u64) -> VoiceKind {
@@ -31,7 +33,9 @@ pub fn VoiceKind.from_index(idx: u64) -> VoiceKind {
         4 => .OpenHat,
         5 => .Tom,
         6 => .Rim,
-        _ => .Bass,
+        7 => .Bass,
+        8 => .Cowbell,
+        _ => .Chord,
     }
 }
 
@@ -45,6 +49,23 @@ pub fn VoiceKind.to_index(k: VoiceKind) -> u64 {
         .Tom => 5,
         .Rim => 6,
         .Bass => 7,
+        .Cowbell => 8,
+        .Chord => 9,
+    }
+}
+
+pub fn VoiceKind.next(k: VoiceKind) -> VoiceKind {
+    match k {
+        .Kick => .Snare,
+        .Snare => .Clap,
+        .Clap => .ClosedHat,
+        .ClosedHat => .OpenHat,
+        .OpenHat => .Tom,
+        .Tom => .Rim,
+        .Rim => .Bass,
+        .Bass => .Cowbell,
+        .Cowbell => .Chord,
+        .Chord => .Kick,
     }
 }
 
@@ -58,6 +79,8 @@ pub fn VoiceKind.short_name(k: VoiceKind) -> str {
         .Tom => "LT",
         .Rim => "RS",
         .Bass => "BS",
+        .Cowbell => "CB",
+        .Chord => "CD",
     }
 }
 
@@ -71,6 +94,8 @@ pub fn VoiceKind.label(k: VoiceKind) -> str {
         .Tom => "LOW TOM",
         .Rim => "RIM PERC",
         .Bass => "SUB BASS",
+        .Cowbell => "COWBELL",
+        .Chord => "CHORD",
     }
 }
 
@@ -83,6 +108,8 @@ pub fn VoiceKind.from_name(s: str) -> Option<VoiceKind> {
     if s == "LT" || s == "tom" || s == "Tom" { return .Some(.Tom) }
     if s == "RS" || s == "rim" || s == "Rim" { return .Some(.Rim) }
     if s == "BS" || s == "bass" || s == "Bass" { return .Some(.Bass) }
+    if s == "CB" || s == "cowbell" || s == "Cowbell" { return .Some(.Cowbell) }
+    if s == "CD" || s == "chord" || s == "Chord" { return .Some(.Chord) }
     .None
 }
 
@@ -97,6 +124,14 @@ pub enum ParamFocus {
     TrackDecay,
     TrackTone,
     TrackPan,
+    TrackDelay,
+    TrackReverb,
+    FxDelayDiv,
+    FxDelayFeedback,
+    FxReverbSize,
+    FxFilter,
+    FxDrive,
+    FxCrush,
 }
 
 pub fn ParamFocus.next(p: ParamFocus) -> ParamFocus {
@@ -109,13 +144,21 @@ pub fn ParamFocus.next(p: ParamFocus) -> ParamFocus {
         .TrackTune => .TrackDecay,
         .TrackDecay => .TrackTone,
         .TrackTone => .TrackPan,
-        .TrackPan => .StepPitch,
+        .TrackPan => .TrackDelay,
+        .TrackDelay => .TrackReverb,
+        .TrackReverb => .FxDelayDiv,
+        .FxDelayDiv => .FxDelayFeedback,
+        .FxDelayFeedback => .FxReverbSize,
+        .FxReverbSize => .FxFilter,
+        .FxFilter => .FxDrive,
+        .FxDrive => .FxCrush,
+        .FxCrush => .StepPitch,
     }
 }
 
 pub fn ParamFocus.prev(p: ParamFocus) -> ParamFocus {
     match p {
-        .StepPitch => .TrackPan,
+        .StepPitch => .FxCrush,
         .StepDecay => .StepPitch,
         .StepProb => .StepDecay,
         .StepRatchet => .StepProb,
@@ -124,6 +167,14 @@ pub fn ParamFocus.prev(p: ParamFocus) -> ParamFocus {
         .TrackDecay => .TrackTune,
         .TrackTone => .TrackDecay,
         .TrackPan => .TrackTone,
+        .TrackDelay => .TrackPan,
+        .TrackReverb => .TrackDelay,
+        .FxDelayDiv => .TrackReverb,
+        .FxDelayFeedback => .FxDelayDiv,
+        .FxReverbSize => .FxDelayFeedback,
+        .FxFilter => .FxReverbSize,
+        .FxDrive => .FxFilter,
+        .FxCrush => .FxDrive,
     }
 }
 
@@ -138,10 +189,48 @@ pub fn ParamFocus.label(p: ParamFocus) -> str {
         .TrackDecay => "TRK DECAY",
         .TrackTone => "TRK TONE",
         .TrackPan => "TRK PAN",
+        .TrackDelay => "TRK DELAY",
+        .TrackReverb => "TRK REVERB",
+        .FxDelayDiv => "DELAY SYNC",
+        .FxDelayFeedback => "DELAY FDBK",
+        .FxReverbSize => "REVERB SIZE",
+        .FxFilter => "DJ FILTER",
+        .FxDrive => "BUS DRIVE",
+        .FxCrush => "BITCRUSH",
     }
 }
 
-/// One sequencer step with velocity and Elektron-style parameter locks.
+/// Pattern-level send return and master performance bus FX settings.
+@derive(Copy, Eq, Show)
+pub struct MasterFx {
+    /// Delay time in 16th-note subdivisions (`1..=8`, default `3` = dotted eighth).
+    pub delay_div: u8 = 3
+    /// Stereo ping-pong delay feedback (`0..=88`).
+    pub delay_feedback: u8 = 42
+    /// Room reverb decay/size (`10..=92`).
+    pub reverb_size: u8 = 54
+    /// Bipolar DJ master filter (`-64..=-1` resonant LPF, `0` bypass, `1..=64` resonant HPF).
+    pub filter: i8 = 0
+    /// Master bus analog saturation/glue (`0..=100`).
+    pub drive: u8 = 18
+    /// Master lofi bitcrusher + sample-rate reduction (`0..=100`).
+    pub crush: u8 = 0
+}
+
+pub fn delay_div_label(div: u8) -> str {
+    match div {
+        1 => "1/16",
+        2 => "1/8",
+        3 => "3/16",
+        4 => "1/4",
+        5 => "5/16",
+        6 => "3/8",
+        7 => "7/16",
+        _ => "1/2",
+    }
+}
+
+/// One sequencer step with velocity, 303 slide, and Elektron-style parameter locks.
 @derive(Copy, Eq, Show)
 pub struct Step {
     pub active: bool = false
@@ -150,6 +239,7 @@ pub struct Step {
     pub decay: i8 = 0
     pub probability: u8 = 100
     pub ratchet: u8 = 1
+    pub slide: bool = false
 }
 
 pub fn Step.off() -> Step { Step {} }
@@ -159,7 +249,7 @@ pub fn Step.hit(velocity: u8) -> Step {
 }
 
 pub fn Step.has_plock(s: Step) -> bool {
-    s.pitch != 0 || s.decay != 0 || s.probability != 100 || s.ratchet != 1
+    s.pitch != 0 || s.decay != 0 || s.probability != 100 || s.ratchet != 1 || s.slide
 }
 
 pub fn Step.clear_plocks(s: Step) -> Step {
@@ -180,7 +270,7 @@ pub fn Step.cycle_velocity(s: Step) -> Step {
     Step { velocity: next_v, ..s }
 }
 
-/// One drum/synth track with independent polyrhythmic step length (`1..=32`).
+/// One drum/synth/sample track with independent polyrhythmic step length (`1..=32`) and FX sends.
 @derive(Eq)
 pub struct Track {
     pub kind: VoiceKind
@@ -190,6 +280,9 @@ pub struct Track {
     pub tune: i8 = 0
     pub decay: u8 = 50
     pub tone: u8 = 55
+    pub delay_send: u8 = 0
+    pub reverb_send: u8 = 0
+    pub sample_path: str = ""
     pub muted: bool = false
     pub solo: bool = false
     pub euclid_pulses: u8 = 0
@@ -199,14 +292,16 @@ pub struct Track {
 
 pub fn Track.default_for(kind: VoiceKind) -> Track {
     match kind {
-        .Kick => Track { kind, volume: 92, pan: 0, tune: 0, decay: 58, tone: 45 },
-        .Snare => Track { kind, volume: 84, pan: -4, tune: 0, decay: 46, tone: 62 },
-        .Clap => Track { kind, volume: 78, pan: 8, tune: 0, decay: 52, tone: 58 },
-        .ClosedHat => Track { kind, volume: 66, pan: -14, tune: 0, decay: 26, tone: 70 },
-        .OpenHat => Track { kind, volume: 64, pan: -12, tune: 0, decay: 62, tone: 68 },
-        .Tom => Track { kind, volume: 76, pan: 18, tune: 0, decay: 54, tone: 44 },
-        .Rim => Track { kind, volume: 72, pan: 22, tune: 0, decay: 30, tone: 66 },
-        .Bass => Track { kind, volume: 82, pan: 0, tune: 0, decay: 52, tone: 48 },
+        .Kick => Track { kind, volume: 92, pan: 0, tune: 0, decay: 58, tone: 45, delay_send: 0, reverb_send: 0 },
+        .Snare => Track { kind, volume: 84, pan: -4, tune: 0, decay: 46, tone: 62, delay_send: 12, reverb_send: 22 },
+        .Clap => Track { kind, volume: 78, pan: 8, tune: 0, decay: 52, tone: 58, delay_send: 24, reverb_send: 32 },
+        .ClosedHat => Track { kind, volume: 66, pan: -14, tune: 0, decay: 26, tone: 70, delay_send: 8, reverb_send: 10 },
+        .OpenHat => Track { kind, volume: 64, pan: -12, tune: 0, decay: 62, tone: 68, delay_send: 14, reverb_send: 20 },
+        .Tom => Track { kind, volume: 76, pan: 18, tune: 0, decay: 54, tone: 44, delay_send: 18, reverb_send: 22 },
+        .Rim => Track { kind, volume: 72, pan: 22, tune: 0, decay: 30, tone: 66, delay_send: 36, reverb_send: 26 },
+        .Bass => Track { kind, volume: 82, pan: 0, tune: 0, decay: 52, tone: 48, delay_send: 10, reverb_send: 0 },
+        .Cowbell => Track { kind, volume: 74, pan: 14, tune: 0, decay: 42, tone: 64, delay_send: 28, reverb_send: 20 },
+        .Chord => Track { kind, volume: 74, pan: -10, tune: 0, decay: 64, tone: 54, delay_send: 46, reverb_send: 44 },
     }
 }
 
@@ -223,11 +318,12 @@ pub fn Track.clear_steps(mut t: Track) {
     t.euclid_rot = 0
 }
 
-/// One pattern bank holding tempo, swing, and 8 tracks.
+/// One pattern bank holding tempo, swing, master FX, and 8 tracks.
 @derive(Eq)
 pub struct Pattern {
     pub bpm: u16 = 124
     pub swing: u8 = 54
+    pub fx: MasterFx = MasterFx {}
     pub tracks: [Track; 8]
 }
 
@@ -235,6 +331,7 @@ pub fn Pattern.empty(bpm: u16, swing: u8) -> Pattern {
     Pattern {
         bpm: clamp_u16(bpm, MIN_BPM, MAX_BPM),
         swing: clamp_u8(swing, MIN_SWING, MAX_SWING),
+        fx: MasterFx {},
         tracks: [
             Track.default_for(.Kick),
             Track.default_for(.Snare),
@@ -345,6 +442,30 @@ pub fn adjust_param(mut p: Pattern, track_idx: u64, step_idx: u64, focus: ParamF
         },
         .TrackPan => {
             p.tracks[track_idx].pan = clamp_i64(p.tracks[track_idx].pan.to_i64() + delta * 4, -64, 64).to_i8()
+        },
+        .TrackDelay => {
+            p.tracks[track_idx].delay_send = clamp_i64(p.tracks[track_idx].delay_send.to_i64() + delta * 4, 0, 100).to_u8()
+        },
+        .TrackReverb => {
+            p.tracks[track_idx].reverb_send = clamp_i64(p.tracks[track_idx].reverb_send.to_i64() + delta * 4, 0, 100).to_u8()
+        },
+        .FxDelayDiv => {
+            p.fx.delay_div = clamp_i64(p.fx.delay_div.to_i64() + delta, 1, 8).to_u8()
+        },
+        .FxDelayFeedback => {
+            p.fx.delay_feedback = clamp_i64(p.fx.delay_feedback.to_i64() + delta * 4, 0, 88).to_u8()
+        },
+        .FxReverbSize => {
+            p.fx.reverb_size = clamp_i64(p.fx.reverb_size.to_i64() + delta * 4, 10, 92).to_u8()
+        },
+        .FxFilter => {
+            p.fx.filter = clamp_i64(p.fx.filter.to_i64() + delta * 4, -64, 64).to_i8()
+        },
+        .FxDrive => {
+            p.fx.drive = clamp_i64(p.fx.drive.to_i64() + delta * 5, 0, 100).to_u8()
+        },
+        .FxCrush => {
+            p.fx.crush = clamp_i64(p.fx.crush.to_i64() + delta * 5, 0, 100).to_u8()
         },
     }
 }

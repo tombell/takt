@@ -1,0 +1,9 @@
+/// Decodes `.flac` one-shot samples into normalized `synth.SampleData` buffers.
+Package {
+    name: "sample"
+    caps: []
+    deps: [
+        Dep { name: "synth" }
+        Dep { name: "flac", source: .Blood }
+    ]
+}

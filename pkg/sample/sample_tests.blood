@@ -1,0 +1,34 @@
+namespace sample
+
+test "decodes 16-bit mono and stereo flac streams accurately" {
+    // 16-bit mono
+    let pcm_mono = std.bytes.Bytes.with_capacity(512)
+    for i in 0..256u64 {
+        let s: i16 = if i % 2 == 0 { 16384 } else { -16384 }
+        pcm_mono.push_u16_le(s.to_u16())
+    }
+    let fmt_m = flac.Format { sample_rate: 44_100, channels: 1, bits_per_sample: 16 }
+    let enc_m = flac.encode(fmt_m, pcm_mono.view_of())?
+    let dec_m = decode_flac(enc_m.view_of())?
+    assert dec_m.sample_rate == 44_100
+    assert dec_m.len_frames() == 256
+    assert std.f64.abs(dec_m.samples_l[0].to_f64() - 0.5) < 0.001
+    assert dec_m.samples_l[0] == dec_m.samples_r[0]
+    assert std.f64.abs(dec_m.samples_l[1].to_f64() + 0.5) < 0.001
+
+    // 16-bit stereo with distinct L/R polarity
+    let pcm_st = std.bytes.Bytes.with_capacity(1024)
+    for _ in 0..256u64 {
+        let l: i16 = 24576
+        let r: i16 = -8192
+        pcm_st.push_u16_le(l.to_u16())
+        pcm_st.push_u16_le(r.to_u16())
+    }
+    let fmt_s = flac.Format { sample_rate: 48_000, channels: 2, bits_per_sample: 16 }
+    let enc_s = flac.encode(fmt_s, pcm_st.view_of())?
+    let dec_s = decode_flac(enc_s.view_of())?
+    assert dec_s.sample_rate == 48_000
+    assert dec_s.len_frames() == 256
+    assert std.f64.abs(dec_s.samples_l[0].to_f64() - 0.75) < 0.001
+    assert std.f64.abs(dec_s.samples_r[0].to_f64() + 0.25) < 0.001
+}

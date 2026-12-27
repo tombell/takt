@@ -1,0 +1,81 @@
+namespace sample
+
+/// Maximum decoded PCM size accepted for a single one-shot sample (~16 MB).
+pub const MAX_SAMPLE_PCM_BYTES: u64 = 16_000_000
+
+@derive(Eq, Show)
+pub struct Error {
+    pub msg: str
+}
+
+priv fn read_i16_le(b: [u8], off: u64) -> f32 {
+    let lo = b[off].to_u16()
+    let hi = b[off + 1].to_u16()
+    let raw = (lo | (hi << 8)).to_i16()
+    (raw.to_f64() / 32768.0).to_f32()
+}
+
+priv fn read_i24_le(b: [u8], off: u64) -> f32 {
+    let b0 = b[off].to_u32()
+    let b1 = b[off + 1].to_u32()
+    let b2 = b[off + 2].to_u32()
+    let u = b0 | (b1 << 8) | (b2 << 16)
+    let signed = ((u << 8).to_i32()) >> 8
+    (signed.to_f64() / 8388608.0).to_f32()
+}
+
+/// Decodes a native `.flac` stream (16- or 24-bit, mono or stereo) into normalized `synth.SampleData`.
+pub fn decode_flac(data: [u8]) -> synth.SampleData fails { Error } {
+    let audio = try {
+        flac.decode(data, MAX_SAMPLE_PCM_BYTES)?
+    } catch {
+        err => fail Error { msg: "FLAC decode failed: $err" }
+    }
+    let fmt = audio.format
+    let bps = fmt.bits_per_sample
+    let ch = fmt.channels
+    if (bps != 16 && bps != 24) || (ch != 1 && ch != 2) {
+        fail Error { msg: "unsupported FLAC format (${ch}ch, ${bps}-bit)" }
+    }
+    let stride = (ch.to_u64()) * (bps.to_u64() / 8)
+    let pcm = audio.pcm_le.view_of()
+    let frames = pcm.len() / stride
+    if frames == 0 {
+        fail Error { msg: "empty FLAC stream" }
+    }
+
+    let samples_l = Vec.with_capacity<f32>(frames)
+    let samples_r = Vec.with_capacity<f32>(frames)
+
+    if bps == 16 && ch == 1 {
+        for fi in 0..frames {
+            let s = read_i16_le(pcm, fi * 2)
+            samples_l.push(s)
+            samples_r.push(s)
+        }
+    } else if bps == 16 && ch == 2 {
+        for fi in 0..frames {
+            let off = fi * 4
+            samples_l.push(read_i16_le(pcm, off))
+            samples_r.push(read_i16_le(pcm, off + 2))
+        }
+    } else if bps == 24 && ch == 1 {
+        for fi in 0..frames {
+            let s = read_i24_le(pcm, fi * 3)
+            samples_l.push(s)
+            samples_r.push(s)
+        }
+    } else {
+        for fi in 0..frames {
+            let off = fi * 6
+            samples_l.push(read_i24_le(pcm, off))
+            samples_r.push(read_i24_le(pcm, off + 3))
+        }
+    }
+
+    synth.SampleData {
+        samples_l,
+        samples_r,
+        sample_rate: fmt.sample_rate,
+    }
+}

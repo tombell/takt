@@ -37,9 +37,9 @@ priv fn starter_house_pattern() -> Pattern {
     p.tracks[7].steps[0] = Step { active: true, velocity: 112, pitch: 0, decay: 10 }
     p.tracks[7].steps[3] = Step { active: true, velocity: 96, pitch: 3 }
     p.tracks[7].steps[6] = Step { active: true, velocity: 100, pitch: 5 }
-    p.tracks[7].steps[10] = Step { active: true, velocity: 108, pitch: 7, decay: 15 }
+    p.tracks[7].steps[10] = Step { active: true, velocity: 108, pitch: 7, decay: 15, slide: true }
     p.tracks[7].steps[13] = Step { active: true, velocity: 92, pitch: 10 }
-    p.tracks[7].steps[15] = Step { active: true, velocity: 86, pitch: 7, decay: -15 }
+    p.tracks[7].steps[15] = Step { active: true, velocity: 86, pitch: 7, decay: -15, slide: true }
     p
 }
 
@@ -102,10 +102,12 @@ priv fn starter_polyrhythm_pattern() -> Pattern {
     p.tracks[4].length = 8
     p.tracks[4].steps[6] = Step.hit(88)
 
+    p.tracks[5] = Track.default_for(.Chord)
     p.tracks[5].length = 9
-    p.tracks[5].steps[0] = Step { active: true, velocity: 90, pitch: 0 }
-    p.tracks[5].steps[4] = Step { active: true, velocity: 84, pitch: 5 }
+    p.tracks[5].steps[0] = Step { active: true, velocity: 94, pitch: 0 }
+    p.tracks[5].steps[4] = Step { active: true, velocity: 86, pitch: 5 }
 
+    p.tracks[6] = Track.default_for(.Cowbell)
     p.tracks[6].length = 7
     apply_euclidean(mut p.tracks[6], 3, 1)
 

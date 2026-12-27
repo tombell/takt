@@ -15,6 +15,7 @@ pub fn encode(proj: pattern.Project) -> str fails { Error } {
     out.push_str("\"\n")
 
     for b in 0..pattern.NUM_BANKS {
+        let fx = proj.banks[b].fx
         out.push_str("\n[[bank]]\n")
         out.push_str("name = \"")
         out.push_str(pattern.bank_name(b.to_u8()))
@@ -23,14 +24,33 @@ pub fn encode(proj: pattern.Project) -> str fails { Error } {
         out.push_u64(proj.banks[b].bpm.to_u64())
         out.push_str("\nswing = ")
         out.push_u64(proj.banks[b].swing.to_u64())
+        out.push_str("\ndelay_div = ")
+        out.push_u64(fx.delay_div.to_u64())
+        out.push_str("\ndelay_feedback = ")
+        out.push_u64(fx.delay_feedback.to_u64())
+        out.push_str("\nreverb_size = ")
+        out.push_u64(fx.reverb_size.to_u64())
+        out.push_str("\nfilter = ")
+        out.push_i64(fx.filter.to_i64())
+        out.push_str("\ndrive = ")
+        out.push_u64(fx.drive.to_u64())
+        out.push_str("\ncrush = ")
+        out.push_u64(fx.crush.to_u64())
         out.push_str("\n")
 
         for ti in 0..pattern.NUM_TRACKS {
             let len = pattern.clamp_u8(proj.banks[b].tracks[ti].length, 1, 32).to_u64()
             out.push_str("\n[[bank.track]]\n")
-            out.push_str("voice = \"")
+            out.push_str("slot = ")
+            out.push_u64(ti + 1)
+            out.push_str("\nvoice = \"")
             out.push_str(proj.banks[b].tracks[ti].kind.short_name())
             out.push_str("\"\n")
+            if proj.banks[b].tracks[ti].sample_path.len() > 0 {
+                out.push_str("sample = ")
+                toml.write_toml_basic_str(mut out, proj.banks[b].tracks[ti].sample_path)
+                out.push_str("\n")
+            }
             out.push_str("length = ")
             out.push_u64(len)
             out.push_str("\nvolume = ")
@@ -43,6 +63,14 @@ pub fn encode(proj: pattern.Project) -> str fails { Error } {
             out.push_u64(proj.banks[b].tracks[ti].decay.to_u64())
             out.push_str("\ntone = ")
             out.push_u64(proj.banks[b].tracks[ti].tone.to_u64())
+            if proj.banks[b].tracks[ti].delay_send > 0 {
+                out.push_str("\ndelay_send = ")
+                out.push_u64(proj.banks[b].tracks[ti].delay_send.to_u64())
+            }
+            if proj.banks[b].tracks[ti].reverb_send > 0 {
+                out.push_str("\nreverb_send = ")
+                out.push_u64(proj.banks[b].tracks[ti].reverb_send.to_u64())
+            }
             if proj.banks[b].tracks[ti].muted { out.push_str("\nmuted = true") }
             if proj.banks[b].tracks[ti].solo { out.push_str("\nsolo = true") }
             out.push_str("\npattern = \"")
@@ -94,6 +122,9 @@ pub fn encode(proj: pattern.Project) -> str fails { Error } {
                     if s.ratchet != 1 {
                         out.push_str(", ratchet = ")
                         out.push_u64(s.ratchet.to_u64())
+                    }
+                    if s.slide {
+                        out.push_str(", slide = true")
                     }
                     out.push_str(" },\n")
                 }
@@ -171,6 +202,12 @@ pub fn decode(text: str) -> pattern.Project fails { Error } {
             pattern.clamp_i64(bpm_i, pattern.MIN_BPM.to_i64(), pattern.MAX_BPM.to_i64()).to_u16(),
             pattern.clamp_i64(swing_i, pattern.MIN_SWING.to_i64(), pattern.MAX_SWING.to_i64()).to_u8(),
         )
+        if bv.get_int("delay_div") is .Some(v) { pat.fx.delay_div = pattern.clamp_i64(v, 1, 8).to_u8() }
+        if bv.get_int("delay_feedback") is .Some(v) { pat.fx.delay_feedback = pattern.clamp_i64(v, 0, 88).to_u8() }
+        if bv.get_int("reverb_size") is .Some(v) { pat.fx.reverb_size = pattern.clamp_i64(v, 10, 92).to_u8() }
+        if bv.get_int("filter") is .Some(v) { pat.fx.filter = pattern.clamp_i64(v, -64, 64).to_i8() }
+        if bv.get_int("drive") is .Some(v) { pat.fx.drive = pattern.clamp_i64(v, 0, 100).to_u8() }
+        if bv.get_int("crush") is .Some(v) { pat.fx.crush = pattern.clamp_i64(v, 0, 100).to_u8() }
 
         if bv.get_array("track") is .Some(track_items) {
             let n_tr = track_items.len()
@@ -184,15 +221,27 @@ pub fn decode(text: str) -> pattern.Project fails { Error } {
                 } else {
                     pattern.VoiceKind.from_index(ti)
                 }
-                let tr_idx = kind.to_index()
+                let tr_idx: u64 = if tv.get_int("slot") is .Some(s1) {
+                    if s1 >= 1 && s1 <= pattern.NUM_TRACKS.to_i64() { (s1 - 1).to_u64() } else { ti }
+                } else if kind.to_index() < pattern.NUM_TRACKS {
+                    kind.to_index()
+                } else {
+                    ti
+                }
                 if tr_idx >= pattern.NUM_TRACKS { continue }
                 let tr = pattern.Track.default_for(kind)
+                // Default sends to 0 when parsing files unless explicitly provided (keeps minimal files clean).
+                tr.delay_send = 0
+                tr.reverb_send = 0
+                if tv.get_str("sample") is .Some(sp) { tr.sample_path = sp }
                 if tv.get_int("length") is .Some(v) { tr.length = pattern.clamp_i64(v, 1, 32).to_u8() }
                 if tv.get_int("volume") is .Some(v) { tr.volume = pattern.clamp_i64(v, 0, 100).to_u8() }
                 if tv.get_int("pan") is .Some(v) { tr.pan = pattern.clamp_i64(v, -64, 64).to_i8() }
                 if tv.get_int("tune") is .Some(v) { tr.tune = pattern.clamp_i64(v, -12, 12).to_i8() }
                 if tv.get_int("decay") is .Some(v) { tr.decay = pattern.clamp_i64(v, 10, 100).to_u8() }
                 if tv.get_int("tone") is .Some(v) { tr.tone = pattern.clamp_i64(v, 0, 100).to_u8() }
+                if tv.get_int("delay_send") is .Some(v) { tr.delay_send = pattern.clamp_i64(v, 0, 100).to_u8() }
+                if tv.get_int("reverb_send") is .Some(v) { tr.reverb_send = pattern.clamp_i64(v, 0, 100).to_u8() }
                 if tv.get_bool("muted") is .Some(v) { tr.muted = v }
                 if tv.get_bool("solo") is .Some(v) { tr.solo = v }
 
@@ -245,7 +294,11 @@ pub fn decode(text: str) -> pattern.Project fails { Error } {
                             .Some(v) => pattern.clamp_i64(v, 1, 4).to_u8(),
                             .None => cur.ratchet,
                         }
-                        tr.steps[si] = pattern.Step { active, velocity, pitch, decay, probability, ratchet }
+                        let slide = match lv.get_bool("slide") {
+                            .Some(v) => v,
+                            .None => cur.slide,
+                        }
+                        tr.steps[si] = pattern.Step { active, velocity, pitch, decay, probability, ratchet, slide }
                     }
                 }
 

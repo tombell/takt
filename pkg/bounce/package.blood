@@ -4,6 +4,7 @@ Package {
     caps: []
     deps: [
         Dep { name: "pattern" }
+        Dep { name: "synth" }
         Dep { name: "sequencer" }
         Dep { name: "flac", source: .Blood }
     ]

@@ -1,16 +1,16 @@
 namespace synth
 
 @budget(max_heap_allocs: 0)
-priv fn render_zero_alloc_check(mut m: Mixer, mut buf: [f32]) {
-    m.render_interleaved(mut buf)
+priv fn render_zero_alloc_check(mut m: Mixer, bpm: u16, fx: pattern.MasterFx, mut buf: [f32]) {
+    m.render_interleaved_fx(bpm, fx, mut buf)
 }
 
-test "all eight drum voices produce bounded finite non-silent audio" {
-    for vi in 0..pattern.NUM_TRACKS {
+test "all ten synth voices produce bounded finite non-silent audio" {
+    for vi in 0..10u64 {
         let kind = pattern.VoiceKind.from_index(vi)
         let m = Mixer.new(42 + vi)
         let tr = pattern.Track.default_for(kind)
-        m.trigger(tr, pattern.Step.hit(115))
+        m.trigger_track(0, tr, pattern.Step.hit(115))
         let buf: [f32; 2048] = [0.0; 2048]
         m.render_interleaved(mut buf)
         let max_abs = 0.0f64
@@ -29,7 +29,9 @@ test "closed hat chokes ringing open hat" {
     let m = Mixer.new(7)
     let oh = pattern.Track.default_for(.OpenHat)
     let ch = pattern.Track.default_for(.ClosedHat)
-    m.trigger(oh, pattern.Step.hit(120))
+    oh.delay_send = 0
+    oh.reverb_send = 0
+    m.trigger_track(4, oh, pattern.Step.hit(120))
     let buf: [f32; 512] = [0.0; 512]
     m.render_interleaved(mut buf)
     let oh_active = false
@@ -40,7 +42,7 @@ test "closed hat chokes ringing open hat" {
     }
     assert oh_active
 
-    m.trigger(ch, pattern.Step.hit(110))
+    m.trigger_track(3, ch, pattern.Step.hit(110))
     let choked = false
     for i in 0..MAX_VOICES {
         if m.voices[i].active && (m.voices[i].kind is .OpenHat) && m.voices[i].choking {
@@ -58,15 +60,107 @@ test "closed hat chokes ringing open hat" {
     }
 }
 
-test "mixer render loop performs zero heap allocations" {
+test "acid slide glides bass frequency continuously without resetting phase" {
+    let m = Mixer.new(19)
+    let bs = pattern.Track.default_for(.Bass)
+    m.trigger_track(7, bs, pattern.Step { active: true, velocity: 112, pitch: 0 })
+    let buf: [f32; 512] = [0.0; 512]
+    m.render_interleaved(mut buf)
+    let f_start = m.voices[0].base_freq
+    let phase_before = m.voices[0].phase
+    assert phase_before > 0.0
+
+    m.trigger_track(7, bs, pattern.Step { active: true, velocity: 112, pitch: 12, slide: true })
+    // Phase stays continuous and target_freq jumps one octave above start
+    assert m.voices[0].phase == phase_before
+    assert m.voices[0].target_freq > f_start * 1.95
+    assert m.voices[0].base_freq < m.voices[0].target_freq
+
+    // Rendering moves base_freq smoothly upward toward target_freq
+    m.render_interleaved(mut buf)
+    assert m.voices[0].base_freq > f_start * 1.05
+    assert m.voices[0].base_freq < m.voices[0].target_freq
+}
+
+test "delay and reverb sends create audible stereo tails after dry signal finishes" {
+    let m = Mixer.new(31)
+    let tr = pattern.Track.default_for(.Rim)
+    tr.decay = 10
+    tr.delay_send = 90
+    tr.reverb_send = 85
+    m.trigger_track(6, tr, pattern.Step.hit(120))
+
+    let fx = pattern.MasterFx { delay_div: 1, delay_feedback: 65, reverb_size: 75 }
+    let buf: [f32; 512] = [0.0; 512]
+    // Render 25 blocks (~145ms) so dry rim decays and delay+reverb echo arrives
+    for _ in 0..25u64 {
+        m.render_interleaved_fx(120, fx, mut buf)
+    }
+    let tail_peak = 0.0f64
+    let stereo_diff = 0.0f64
+    for i in 0..256u64 {
+        let l = buf[i * 2].to_f64()
+        let r = buf[i * 2 + 1].to_f64()
+        assert std.f64.is_finite(l) && std.f64.is_finite(r)
+        let a = std.f64.max(std.f64.abs(l), std.f64.abs(r))
+        if a > tail_peak { tail_peak = a }
+        let d = std.f64.abs(l - r)
+        if d > stereo_diff { stereo_diff = d }
+    }
+    assert tail_peak > 0.01
+    assert stereo_diff > 0.001
+}
+
+test "master dj filter drive and bitcrusher stay bounded and shape audio" {
+    let fx_lpf = pattern.MasterFx { filter: -48, drive: 50, crush: 40 }
+    let fx_hpf = pattern.MasterFx { filter: 48, drive: 30, crush: 0 }
+    for fx in [fx_lpf, fx_hpf] {
+        let m = Mixer.new(55)
+        m.trigger_track(0, pattern.Track.default_for(.Kick), pattern.Step.hit(124))
+        m.trigger_track(1, pattern.Track.default_for(.Snare), pattern.Step.hit(112))
+        let buf: [f32; 1024] = [0.0; 1024]
+        m.render_interleaved_fx(124, fx, mut buf)
+        let peak = 0.0f64
+        for i in 0..1024u64 {
+            let v = buf[i].to_f64()
+            assert std.f64.is_finite(v) && std.f64.abs(v) <= 1.0
+            if std.f64.abs(v) > peak { peak = std.f64.abs(v) }
+        }
+        assert peak > 0.01
+    }
+}
+
+test "sample bank one-shot playback and full fx render perform zero heap allocations" {
     let m = Mixer.new(99)
-    m.trigger(pattern.Track.default_for(.Kick), pattern.Step.hit(124))
-    m.trigger(pattern.Track.default_for(.Snare), pattern.Step.hit(108))
-    m.trigger(pattern.Track.default_for(.ClosedHat), pattern.Step.hit(96))
-    m.trigger(pattern.Track.default_for(.Bass), pattern.Step { active: true, velocity: 112, pitch: 5 })
+    let sl: Vec<f32> = Vec.with_capacity<f32>(512)
+    let sr: Vec<f32> = Vec.with_capacity<f32>(512)
+    for i in 0..512u64 {
+        let s = (std.f64.sin(i.to_f64() * 0.12) * 0.7).to_f32()
+        sl.push(s)
+        sr.push(s)
+    }
+    m.samples.set_slot(0, .Some(SampleData { samples_l: sl, samples_r: sr, sample_rate: 44_100 }))
+
+    let samp_tr = pattern.Track.default_for(.Kick)
+    samp_tr.sample_path = "kick.flac"
+    samp_tr.delay_send = 40
+    samp_tr.reverb_send = 30
+    m.trigger_track(0, samp_tr, pattern.Step.hit(124))
+    m.trigger_track(1, pattern.Track.default_for(.Snare), pattern.Step.hit(108))
+    m.trigger_track(5, pattern.Track.default_for(.Chord), pattern.Step { active: true, velocity: 100, pitch: 5 })
+    m.trigger_track(7, pattern.Track.default_for(.Bass), pattern.Step { active: true, velocity: 112, pitch: 3 })
+
+    let fx = pattern.MasterFx { delay_div: 3, delay_feedback: 50, reverb_size: 65, filter: -16, drive: 35, crush: 25 }
     let buf: [f32; 512] = [0.0; 512]
     let before = std.perf.heap_allocs()
-    render_zero_alloc_check(mut m, mut buf)
+    render_zero_alloc_check(mut m, 124, fx, mut buf)
     let after = std.perf.heap_allocs()
     assert after == before
+
+    let peak = 0.0f64
+    for i in 0..512u64 {
+        let a = std.f64.abs(buf[i].to_f64())
+        if a > peak { peak = a }
+    }
+    assert peak > 0.05
 }

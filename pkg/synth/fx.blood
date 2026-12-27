@@ -1,0 +1,210 @@
+namespace synth
+
+priv const DELAY_SIZE: u64 = 65_536
+priv const DELAY_MASK: u64 = 65_535
+
+priv const COMB_LENS: [u64; 8] = [1116, 1188, 1277, 1356, 1139, 1211, 1300, 1379]
+priv const COMB_OFFS: [u64; 8] = [0, 1116, 2304, 3581, 4937, 6076, 7287, 8587]
+priv const COMB_TOTAL: u64 = 9966
+
+priv const AP_LENS: [u64; 4] = [556, 441, 579, 464]
+priv const AP_OFFS: [u64; 4] = [0, 556, 997, 1576]
+priv const AP_TOTAL: u64 = 2040
+
+priv fn zero_vec_f32(len: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(len)
+    for _ in 0..len {
+        v.push(0.0f32)
+    }
+    v
+}
+
+/// Preallocated zero-runtime-allocation stereo send FX (BPM-synced ping-pong delay + room reverb)
+/// and master performance bus (bipolar DJ LPF/HPF filter, bitcrusher, analog drive/limiter).
+pub struct FxBus {
+    priv delay_l: Vec<f32>
+    priv delay_r: Vec<f32>
+    priv delay_pos: u64 = 0
+    priv dly_lp_l: f64 = 0.0
+    priv dly_lp_r: f64 = 0.0
+
+    priv comb_buf: Vec<f32>
+    priv comb_pos: [u64; 8] = [0; 8]
+    priv comb_lp: [f64; 8] = [0.0; 8]
+
+    priv ap_buf: Vec<f32>
+    priv ap_pos: [u64; 4] = [0; 4]
+
+    priv filter_pos: f64 = 0.0
+    priv flt_l1: f64 = 0.0
+    priv flt_l2: f64 = 0.0
+    priv flt_r1: f64 = 0.0
+    priv flt_r2: f64 = 0.0
+
+    priv crush_hold_l: f64 = 0.0
+    priv crush_hold_r: f64 = 0.0
+    priv crush_cnt: u64 = 0
+}
+
+pub fn FxBus.new() -> FxBus {
+    FxBus {
+        delay_l: zero_vec_f32(DELAY_SIZE),
+        delay_r: zero_vec_f32(DELAY_SIZE),
+        comb_buf: zero_vec_f32(COMB_TOTAL),
+        ap_buf: zero_vec_f32(AP_TOTAL),
+    }
+}
+
+/// Computes BPM-synced stereo delay time in samples for `delay_div` 16th notes (`1..=8`).
+pub fn delay_samples_for(bpm: u16, delay_div: u8) -> u64 {
+    let safe_bpm = pattern.clamp_u16(bpm, pattern.MIN_BPM, pattern.MAX_BPM).to_u64()
+    let div = pattern.clamp_u8(delay_div, 1, 8).to_u64()
+    let raw = (15u64 * pattern.SAMPLE_RATE.to_u64() * div) / safe_bpm
+    if raw < 64 {
+        64u64
+    } else if raw > DELAY_SIZE - 2 {
+        DELAY_SIZE - 2
+    } else {
+        raw
+    }
+}
+
+/// Processes one stereo dry frame plus delay/reverb sends through the send returns and master FX bus.
+/// Performs zero heap allocations.
+pub fn FxBus.process(
+    mut b: FxBus,
+    dry_l: f64,
+    dry_r: f64,
+    dly_in_l: f64,
+    dly_in_r: f64,
+    rev_in_l: f64,
+    rev_in_r: f64,
+    delay_n: u64,
+    fx: pattern.MasterFx,
+) -> (f64, f64) {
+    // 1. BPM-synced stereo ping-pong delay with warm analog feedback damping
+    let ridx = (b.delay_pos + DELAY_SIZE - delay_n) & DELAY_MASK
+    let tap_l = b.delay_l[ridx].to_f64()
+    let tap_r = b.delay_r[ridx].to_f64()
+
+    // One-pole lowpass damping (~4.5 kHz) inside feedback path
+    b.dly_lp_l = b.dly_lp_l + 0.45 * (tap_l - b.dly_lp_l)
+    b.dly_lp_r = b.dly_lp_r + 0.45 * (tap_r - b.dly_lp_r)
+
+    let fb = pattern.clamp_u8(fx.delay_feedback, 0, 88).to_f64() / 100.0
+    // Slight L/R cross injection gives centered hits natural ping-pong stereo movement
+    let wr_l = dly_in_l * 0.85 + dly_in_r * 0.15 + b.dly_lp_r * fb
+    let wr_r = dly_in_r * 0.65 + dly_in_l * 0.35 + b.dly_lp_l * fb
+    b.delay_l[b.delay_pos] = std.f64.tanh(wr_l).to_f32()
+    b.delay_r[b.delay_pos] = std.f64.tanh(wr_r).to_f32()
+    b.delay_pos = (b.delay_pos + 1) & DELAY_MASK
+
+    // 2. Stereo Schroeder/Freeverb room reverb (4 damped combs + 2 allpasses per channel)
+    let rev_fb = 0.66 + (pattern.clamp_u8(fx.reverb_size, 10, 92).to_f64() / 100.0) * 0.24
+    let damp = 0.28
+    let rev_mono_l = (rev_in_l * 0.75 + rev_in_r * 0.25) * 0.28
+    let rev_mono_r = (rev_in_r * 0.75 + rev_in_l * 0.25) * 0.28
+
+    let comb_l = 0.0
+    for ci in 0..4u64 {
+        let idx = COMB_OFFS[ci] + b.comb_pos[ci]
+        let y = b.comb_buf[idx].to_f64()
+        let lp = y * (1.0 - damp) + b.comb_lp[ci] * damp
+        b.comb_lp[ci] = lp
+        b.comb_buf[idx] = (rev_mono_l + lp * rev_fb).to_f32()
+        let np = b.comb_pos[ci] + 1
+        b.comb_pos[ci] = if np >= COMB_LENS[ci] { 0 } else { np }
+        comb_l = comb_l + y
+    }
+
+    let comb_r = 0.0
+    for ci in 4..8u64 {
+        let idx = COMB_OFFS[ci] + b.comb_pos[ci]
+        let y = b.comb_buf[idx].to_f64()
+        let lp = y * (1.0 - damp) + b.comb_lp[ci] * damp
+        b.comb_lp[ci] = lp
+        b.comb_buf[idx] = (rev_mono_r + lp * rev_fb).to_f32()
+        let np = b.comb_pos[ci] + 1
+        b.comb_pos[ci] = if np >= COMB_LENS[ci] { 0 } else { np }
+        comb_r = comb_r + y
+    }
+
+    let rev_l = comb_l
+    for ai in 0..2u64 {
+        let idx = AP_OFFS[ai] + b.ap_pos[ai]
+        let buf_y = b.ap_buf[idx].to_f64()
+        let out = buf_y - rev_l * 0.5
+        b.ap_buf[idx] = (rev_l + buf_y * 0.5).to_f32()
+        let np = b.ap_pos[ai] + 1
+        b.ap_pos[ai] = if np >= AP_LENS[ai] { 0 } else { np }
+        rev_l = out
+    }
+
+    let rev_r = comb_r
+    for ai in 2..4u64 {
+        let idx = AP_OFFS[ai] + b.ap_pos[ai]
+        let buf_y = b.ap_buf[idx].to_f64()
+        let out = buf_y - rev_r * 0.5
+        b.ap_buf[idx] = (rev_r + buf_y * 0.5).to_f32()
+        let np = b.ap_pos[ai] + 1
+        b.ap_pos[ai] = if np >= AP_LENS[ai] { 0 } else { np }
+        rev_r = out
+    }
+
+    // Sum dry + stereo delay return + stereo room reverb return
+    let mix_l = dry_l + tap_l * 0.58 + rev_l * 0.45
+    let mix_r = dry_r + tap_r * 0.58 + rev_r * 0.45
+
+    // 3. Master DJ bipolar resonant filter (-64..0 LPF, 0 bypass, 0..+64 HPF)
+    let flt_target = fx.filter.to_f64() / 64.0
+    b.filter_pos = b.filter_pos + 0.004 * (flt_target - b.filter_pos)
+    let (f_l, f_r) = if b.filter_pos < -0.005 {
+        let t = 0.0 - b.filter_pos
+        let fc = 17500.0 * std.f64.exp2(-7.3 * t)
+        let q = 1.1 + 1.45 * t
+        let (lp_l, _, _) = svf_step(mut b.flt_l1, mut b.flt_l2, mix_l, fc, q)
+        let (lp_r, _, _) = svf_step(mut b.flt_r1, mut b.flt_r2, mix_r, fc, q)
+        let blend = if t < 0.06 { t / 0.06 } else { 1.0 }
+        (mix_l + (lp_l - mix_l) * blend, mix_r + (lp_r - mix_r) * blend)
+    } else if b.filter_pos > 0.005 {
+        let t = b.filter_pos
+        let fc = 28.0 * std.f64.exp2(7.8 * t)
+        let q = 1.1 + 1.35 * t
+        let (_, _, hp_l) = svf_step(mut b.flt_l1, mut b.flt_l2, mix_l, fc, q)
+        let (_, _, hp_r) = svf_step(mut b.flt_r1, mut b.flt_r2, mix_r, fc, q)
+        let blend = if t < 0.06 { t / 0.06 } else { 1.0 }
+        (mix_l + (hp_l - mix_l) * blend, mix_r + (hp_r - mix_r) * blend)
+    } else {
+        // Keep SVF states gently zeroed during bypass so engagement is click-free
+        b.flt_l1 = b.flt_l1 * 0.99
+        b.flt_l2 = b.flt_l2 * 0.99
+        b.flt_r1 = b.flt_r1 * 0.99
+        b.flt_r2 = b.flt_r2 * 0.99
+        (mix_l, mix_r)
+    }
+
+    // 4. Master lofi bitcrusher + sample-rate reduction
+    let (cr_l, cr_r) = if fx.crush > 0 {
+        let c = pattern.clamp_u8(fx.crush, 0, 100).to_u64()
+        let hold_n = 1u64 + (c * 18u64) / 100u64
+        if b.crush_cnt == 0 {
+            let bits = 14.0 - (c.to_f64() / 100.0) * 10.5
+            let levels = std.f64.exp2(bits - 1.0)
+            b.crush_hold_l = std.f64.round(std.f64.clamp(f_l, -1.5, 1.5) * levels) / levels
+            b.crush_hold_r = std.f64.round(std.f64.clamp(f_r, -1.5, 1.5) * levels) / levels
+        }
+        b.crush_cnt = b.crush_cnt + 1
+        if b.crush_cnt >= hold_n { b.crush_cnt = 0 }
+        (b.crush_hold_l, b.crush_hold_r)
+    } else {
+        b.crush_cnt = 0
+        (f_l, f_r)
+    }
+
+    // 5. Master bus analog drive & soft-clip glue
+    let drv = pattern.clamp_u8(fx.drive, 0, 100).to_f64() / 100.0
+    let pre = 0.85 + drv * 2.2
+    let out_l = std.f64.tanh(cr_l * pre) * 0.96
+    let out_r = std.f64.tanh(cr_r * pre) * 0.96
+    (out_l, out_r)
+}

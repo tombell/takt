@@ -59,3 +59,15 @@ test "audio worker drains commands under AudioOut.Null without hardware" {
         assert ready_val == 1
     }
 }
+
+test "scan_flac_files discovers nested flac samples in virtual filesystem" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("kit/hats")?
+        std.sys.write_text("kit/808_kick.flac", "fLaC")?
+        std.sys.write_text("kit/hats/ch.FLAC", "fLaC")?
+        std.sys.write_text("kit/notes.txt", "ignore")?
+
+        let found = scan_flac_files("kit")
+        assert found.len() == 2
+    }
+}

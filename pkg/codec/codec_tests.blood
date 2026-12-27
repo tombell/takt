@@ -1,8 +1,20 @@
 namespace codec
 
-test "toml project round-trip preserves banks polyrhythms and p-locks" {
+test "toml project round-trip preserves banks fx sends samples slides and p-locks" {
     let orig = pattern.Project.starter()
     orig.active_bank = 2
+    orig.banks[0].fx = pattern.MasterFx {
+        delay_div: 4,
+        delay_feedback: 60,
+        reverb_size: 72,
+        filter: -24,
+        drive: 45,
+        crush: 20,
+    }
+    orig.banks[0].tracks[5].kind = .Chord
+    orig.banks[0].tracks[5].sample_path = "samples/dub_stab.flac"
+    orig.banks[0].tracks[5].delay_send = 64
+    orig.banks[0].tracks[5].reverb_send = 52
     orig.banks[0].tracks[7].steps[2] = pattern.Step {
         active: true,
         velocity: 91,
@@ -10,6 +22,7 @@ test "toml project round-trip preserves banks polyrhythms and p-locks" {
         decay: 25,
         probability: 65,
         ratchet: 3,
+        slide: true,
     }
     orig.banks[1].tracks[3].length = 24
     orig.banks[1].tracks[3].steps[21] = pattern.Step {
@@ -25,14 +38,18 @@ test "toml project round-trip preserves banks polyrhythms and p-locks" {
     for b in 0..pattern.NUM_BANKS {
         assert decoded.banks[b].bpm == orig.banks[b].bpm
         assert decoded.banks[b].swing == orig.banks[b].swing
+        assert decoded.banks[b].fx == orig.banks[b].fx
         for ti in 0..pattern.NUM_TRACKS {
             assert decoded.banks[b].tracks[ti].kind == orig.banks[b].tracks[ti].kind
+            assert decoded.banks[b].tracks[ti].sample_path == orig.banks[b].tracks[ti].sample_path
             assert decoded.banks[b].tracks[ti].length == orig.banks[b].tracks[ti].length
             assert decoded.banks[b].tracks[ti].volume == orig.banks[b].tracks[ti].volume
             assert decoded.banks[b].tracks[ti].pan == orig.banks[b].tracks[ti].pan
             assert decoded.banks[b].tracks[ti].tune == orig.banks[b].tracks[ti].tune
             assert decoded.banks[b].tracks[ti].decay == orig.banks[b].tracks[ti].decay
             assert decoded.banks[b].tracks[ti].tone == orig.banks[b].tracks[ti].tone
+            assert decoded.banks[b].tracks[ti].delay_send == orig.banks[b].tracks[ti].delay_send
+            assert decoded.banks[b].tracks[ti].reverb_send == orig.banks[b].tracks[ti].reverb_send
             assert decoded.banks[b].tracks[ti].muted == orig.banks[b].tracks[ti].muted
             assert decoded.banks[b].tracks[ti].solo == orig.banks[b].tracks[ti].solo
             for si in 0..pattern.MAX_STEPS {
@@ -55,12 +72,12 @@ test "hand-written minimal toml project loads cleanly" {
     voice = "BD"
     length = 8
     pattern = "X...x..."
-    locks = [{ step = 5, pitch = -5, ratchet = 2 }]
+    locks = [{ step = 5, pitch = -5, ratchet = 2, slide = true }]
     """
     let proj = decode(text)?
     assert proj.active_bank == 1
     assert proj.banks[1].bpm == 135 && proj.banks[1].swing == 60
     assert proj.banks[1].tracks[0].length == 8
     assert proj.banks[1].tracks[0].steps[0].active && proj.banks[1].tracks[0].steps[0].velocity == 124
-    assert proj.banks[1].tracks[0].steps[4].active && proj.banks[1].tracks[0].steps[4].pitch == -5 && proj.banks[1].tracks[0].steps[4].ratchet == 2
+    assert proj.banks[1].tracks[0].steps[4].active && proj.banks[1].tracks[0].steps[4].pitch == -5 && proj.banks[1].tracks[0].steps[4].ratchet == 2 && proj.banks[1].tracks[0].steps[4].slide
 }

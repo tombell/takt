@@ -25,6 +25,8 @@ pub enum AudioCmd {
     SetPlaying { playing: bool },
     ResetClock,
     PreviewTrack { track: u8 },
+    SetSample { track: u8, sample: Option<synth.SampleData> },
+    AuditionSample { sample: synth.SampleData },
     Stop,
 }
 
@@ -96,7 +98,15 @@ pub fn Engine.reset_clock(mut e: Engine) {
 
 pub fn Engine.preview_track(mut e: Engine, track_idx: u64) {
     if track_idx >= pattern.NUM_TRACKS { return }
-    e.mixer.trigger(e.pattern.tracks[track_idx], pattern.Step.hit(112))
+    e.mixer.trigger_track(track_idx, e.pattern.tracks[track_idx], pattern.Step.hit(112))
+}
+
+pub fn Engine.set_sample(mut e: Engine, track_idx: u64, move sample: Option<synth.SampleData>) {
+    e.mixer.samples.set_slot(track_idx, move sample)
+}
+
+pub fn Engine.audition_sample(mut e: Engine, move sample: synth.SampleData) {
+    e.mixer.audition_sample(move sample)
 }
 
 priv fn Engine.fire_step(mut e: Engine) {
@@ -113,7 +123,7 @@ priv fn Engine.fire_step(mut e: Engine) {
         if !st.active { continue }
         if !e.prob_rng.roll_percent(st.probability) { continue }
 
-        e.mixer.trigger(e.pattern.tracks[ti], st)
+        e.mixer.trigger_track(ti, e.pattern.tracks[ti], st)
         let r = pattern.clamp_u8(st.ratchet, 1, 4)
         if r > 1 {
             let interval = dur / r.to_u64()
@@ -145,7 +155,7 @@ pub fn Engine.render_block(mut e: Engine, mut out_lr: [f32]) {
                     let st = e.ratchet_step[ti]
                     let decayed_vel = pattern.clamp_u8((st.velocity.to_u64() * 88 / 100).to_u8(), 20, 127)
                     let sub_st = pattern.Step { velocity: decayed_vel, ..st }
-                    e.mixer.trigger(e.pattern.tracks[ti], sub_st)
+                    e.mixer.trigger_track(ti, e.pattern.tracks[ti], sub_st)
                 }
                 e.ratchet_remaining[ti] = e.ratchet_remaining[ti] - 1
                 e.ratchet_countdown[ti] = e.ratchet_interval[ti]
@@ -163,7 +173,7 @@ pub fn Engine.render_block(mut e: Engine, mut out_lr: [f32]) {
         }
         if chunk == 0 { chunk = 1 }
 
-        e.mixer.render_interleaved(mut out_lr[pos * 2..(pos + chunk) * 2])
+        e.mixer.render_interleaved_fx(e.pattern.bpm, e.pattern.fx, mut out_lr[pos * 2..(pos + chunk) * 2])
 
         if e.playing {
             e.samples_until_step = if e.samples_until_step > chunk { e.samples_until_step - chunk } else { 0 }

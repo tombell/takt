@@ -1,10 +1,21 @@
 namespace takt
 
-/// Background disk I/O requests so TOML saves and lossless FLAC bounces never block the TUI or audio.
+/// Background disk I/O requests so TOML saves, FLAC bounces, sample scans, and sample decoding
+/// never block the TUI or real-time audio worker.
 pub enum IoJob {
     SaveToml { path: str, project: pattern.Project },
     BounceFlac { path: str, pattern: pattern.Pattern, bars: u64 },
+    ScanSamples { root_dir: str },
+    LoadSample { track: u8, path: str },
+    AuditionSample { path: str },
+    SyncBankSamples { paths: [str; 8] },
     Stop,
+}
+
+/// Asynchronous results delivered from the I/O worker back to the TUI thread.
+pub struct IoInbox {
+    pub notice: Option<str> = .None
+    pub scanned_samples: Option<Vec<str>> = .None
 }
 
 pub fn atomic_load(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
@@ -13,6 +24,54 @@ pub fn atomic_load(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
 
 pub fn atomic_store(s: std.sync.Shared<std.sync.Atomic<u64>>, val: u64) {
     std.sync.Shared.with(s) { a => a.store(val, std.sync.Ordering.Release) }
+}
+
+/// Scans `root_dir` (up to depth 6) for `.flac` files using `pkg/walk`.
+pub fn scan_flac_files(root_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let exists = try { std.sys.Fs.exists(root_dir)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return out }
+    let opts = walk.Options.new([root_dir.clone()])
+    opts.max_depth = 6
+    opts.no_ignore = true
+    let w = walk.Walk.new(opts)
+    while w.next() is .Some(entry) {
+        if entry.kind is .File && (entry.name.ends_with(".flac") || entry.name.ends_with(".FLAC")) {
+            out.push(entry.path.clone())
+            if out.len() >= 2000 { break }
+        }
+    }
+    out
+}
+
+/// Loads all `.flac` samples referenced by `pat`'s tracks into a `synth.SampleBank`.
+pub fn load_sample_bank_for_pattern(pat: pattern.Pattern) -> synth.SampleBank needs { std.sys.Fs } {
+    let bank = synth.SampleBank.empty()
+    for ti in 0..pattern.NUM_TRACKS {
+        let sp = pat.tracks[ti].sample_path.clone()
+        if sp.len() == 0 { continue }
+        let loaded: Option<synth.SampleData> = try {
+            let raw = std.sys.Fs.read(sp)?
+            .Some(sample.decode_flac(raw.view_of())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            sample.Error { .. } => .None,
+        }
+        bank.set_slot(ti, move loaded)
+    }
+    bank
+}
+
+priv fn apply_audio_cmd(mut eng: sequencer.Engine, move cmd: sequencer.AudioCmd) -> bool {
+    match move cmd {
+        .SetPattern { pattern: pat } => { eng.pattern = pat; true },
+        .SetPlaying { playing } => { eng.set_playing(playing); true },
+        .ResetClock => { eng.reset_clock(); true },
+        .PreviewTrack { track } => { eng.preview_track(track.to_u64()); true },
+        .SetSample { track, sample: sd } => { eng.set_sample(track.to_u64(), move sd); true },
+        .AuditionSample { sample: sd } => { eng.audition_sample(move sd); true },
+        .Stop => false,
+    }
 }
 
 /// Background audio rendering loop driven on a Blood worker thread.
@@ -41,17 +100,11 @@ pub fn run_audio_worker(
 
     while running {
         while true {
-            match cmd_ch.try_recv() {
-                .Ok(cmd) => match move cmd {
-                    .SetPattern { pattern: pat } => { eng.pattern = pat },
-                    .SetPlaying { playing } => { eng.set_playing(playing) },
-                    .ResetClock => { eng.reset_clock() },
-                    .PreviewTrack { track } => { eng.preview_track(track.to_u64()) },
-                    .Stop => { running = false },
-                },
-                .Err(.Empty) => break,
-                .Err(.Closed) => { running = false; break },
-            }
+            let got = cmd_ch.try_recv()
+            if got is .Err(.Empty) { break }
+            if got is .Err(.Closed) { running = false; break }
+            let .Some(cmd) = got.ok() else { break }
+            if !apply_audio_cmd(mut eng, move cmd) { running = false }
         }
         if !running { break }
 
@@ -98,11 +151,26 @@ pub fn run_audio_worker(
     std.sync.Shared.release_atomic(move audio_ready)
 }
 
-/// Background worker handling TOML saves and lossless FLAC bounces off the UI thread.
+priv fn push_notice(
+    inbox_shared: std.sync.Shared<std.sync.Mutex<IoInbox>>,
+    ui_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+    move msg: str,
+) needs { terminal.TermWakeSys } {
+    std.sync.Shared.with_mutex(inbox_shared) { mut box =>
+        box.notice = .Some(msg)
+    }
+    let _ = ui_sink.try_send(UiMsg.AudioTick)
+    let _ = waker.wake()
+}
+
+/// Background worker handling TOML saves, FLAC bounces, sample scanning, and sample decoding
+/// off the UI and real-time audio threads.
 pub fn run_io_worker(
     io_ch: std.sync.Channel<IoJob>,
+    move audio_sink: std.sync.Sink<sequencer.AudioCmd>,
     move ui_sink: std.sync.Sink<UiMsg>,
-    move notice_shared: std.sync.Shared<std.sync.Mutex<Option<str>>>,
+    move inbox_shared: std.sync.Shared<std.sync.Mutex<IoInbox>>,
     waker: terminal.Waker,
 ) needs { std.sys.Fs, terminal.TermWakeSys } {
     while true {
@@ -122,15 +190,12 @@ pub fn run_io_worker(
                     codec.Error { msg: m } => "Save failed: $m",
                     std.sys.IoError { path: p, .. } => "Save failed: could not write $p",
                 }
-                std.sync.Shared.with_mutex(notice_shared) { mut slot =>
-                    slot = .Some(msg)
-                }
-                let _ = ui_sink.try_send(UiMsg.AudioTick)
-                let _ = waker.wake()
+                push_notice(inbox_shared, ui_sink, waker, move msg)
             },
             .BounceFlac { path, pattern: pat, bars } => {
                 let msg = try {
-                    let bytes = bounce.to_flac(pat, bars, 0x7a47_f1ac_0001)?
+                    let bank = load_sample_bank_for_pattern(pat)
+                    let bytes = bounce.to_flac_with_samples(pat, move bank, bars, 0x7a47_f1ac_0001)?
                     let kb = (bytes.len() + 512) / 1024
                     std.sys.Fs.write(path, bytes)?
                     "Bounced $path (${bars} bars, ${kb} KB FLAC)"
@@ -138,14 +203,69 @@ pub fn run_io_worker(
                     bounce.Error { msg: m } => "Bounce failed: $m",
                     std.sys.IoError { path: p, .. } => "Bounce failed: could not write $p",
                 }
-                std.sync.Shared.with_mutex(notice_shared) { mut slot =>
-                    slot = .Some(msg)
+                push_notice(inbox_shared, ui_sink, waker, move msg)
+            },
+            .ScanSamples { root_dir } => {
+                let files = scan_flac_files(root_dir)
+                let count = files.len()
+                std.sync.Shared.with_mutex(inbox_shared) { mut box =>
+                    box.scanned_samples = .Some(files)
+                    box.notice = .Some(if count == 0 {
+                        "No .flac files found under $root_dir"
+                    } else {
+                        "Found $count .flac samples under $root_dir"
+                    })
                 }
                 let _ = ui_sink.try_send(UiMsg.AudioTick)
                 let _ = waker.wake()
             },
+            .LoadSample { track, path } => {
+                let msg = try {
+                    let raw = std.sys.Fs.read(path)?
+                    let sd = sample.decode_flac(raw.view_of())?
+                    let _ = audio_sink.try_send(sequencer.AudioCmd.SetSample { track, sample: .Some(sd) })
+                    let _ = audio_sink.try_send(sequencer.AudioCmd.PreviewTrack { track })
+                    "Loaded sample $path -> track ${track.to_u64() + 1}"
+                } catch {
+                    std.sys.IoError { path: p, .. } => "Sample load failed: cannot read $p",
+                    sample.Error { msg: m } => "Sample decode failed: $m",
+                }
+                push_notice(inbox_shared, ui_sink, waker, move msg)
+            },
+            .AuditionSample { path } => {
+                let ok = try {
+                    let raw = std.sys.Fs.read(path)?
+                    let sd = sample.decode_flac(raw.view_of())?
+                    let _ = audio_sink.try_send(sequencer.AudioCmd.AuditionSample { sample: sd })
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    sample.Error { .. } => false,
+                }
+                if !ok {
+                    push_notice(inbox_shared, ui_sink, waker, "Could not preview $path")
+                }
+            },
+            .SyncBankSamples { paths } => {
+                for ti in 0..pattern.NUM_TRACKS {
+                    let sp = paths[ti].clone()
+                    if sp.len() == 0 {
+                        let _ = audio_sink.try_send(sequencer.AudioCmd.SetSample { track: ti.to_u8(), sample: .None })
+                    } else {
+                        let loaded: Option<synth.SampleData> = try {
+                            let raw = std.sys.Fs.read(sp)?
+                            .Some(sample.decode_flac(raw.view_of())?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                            sample.Error { .. } => .None,
+                        }
+                        let _ = audio_sink.try_send(sequencer.AudioCmd.SetSample { track: ti.to_u8(), sample: loaded })
+                    }
+                }
+            },
         }
     }
+    std.sync.Sink.release(move audio_sink)
     std.sync.Sink.release(move ui_sink)
-    std.sync.Shared.release_mutex(move notice_shared)
+    std.sync.Shared.release_mutex(move inbox_shared)
 }
