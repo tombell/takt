@@ -1,0 +1,9 @@
+/// TOML serialization and parsing for `pattern.Project`.
+Package {
+    name: "codec"
+    caps: []
+    deps: [
+        Dep { name: "pattern" }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

@@ -1,4 +1,4 @@
-namespace takt
+namespace synth
 
 @budget(max_heap_allocs: 0)
 priv fn render_zero_alloc_check(mut m: Mixer, mut buf: [f32]) {
@@ -6,11 +6,11 @@ priv fn render_zero_alloc_check(mut m: Mixer, mut buf: [f32]) {
 }
 
 test "all eight drum voices produce bounded finite non-silent audio" {
-    for vi in 0..NUM_TRACKS {
-        let kind = VoiceKind.from_index(vi)
+    for vi in 0..pattern.NUM_TRACKS {
+        let kind = pattern.VoiceKind.from_index(vi)
         let m = Mixer.new(42 + vi)
-        let tr = Track.default_for(kind)
-        m.trigger(tr, Step.hit(115))
+        let tr = pattern.Track.default_for(kind)
+        m.trigger(tr, pattern.Step.hit(115))
         let buf: [f32; 2048] = [0.0; 2048]
         m.render_interleaved(mut buf)
         let max_abs = 0.0f64
@@ -27,12 +27,11 @@ test "all eight drum voices produce bounded finite non-silent audio" {
 
 test "closed hat chokes ringing open hat" {
     let m = Mixer.new(7)
-    let oh = Track.default_for(.OpenHat)
-    let ch = Track.default_for(.ClosedHat)
-    m.trigger(oh, Step.hit(120))
+    let oh = pattern.Track.default_for(.OpenHat)
+    let ch = pattern.Track.default_for(.ClosedHat)
+    m.trigger(oh, pattern.Step.hit(120))
     let buf: [f32; 512] = [0.0; 512]
     m.render_interleaved(mut buf)
-    // Open hat should still be active
     let oh_active = false
     for i in 0..MAX_VOICES {
         if m.voices[i].active && (m.voices[i].kind is .OpenHat) {
@@ -41,8 +40,7 @@ test "closed hat chokes ringing open hat" {
     }
     assert oh_active
 
-    // Triggering closed hat flags open hat for fast choke fade
-    m.trigger(ch, Step.hit(110))
+    m.trigger(ch, pattern.Step.hit(110))
     let choked = false
     for i in 0..MAX_VOICES {
         if m.voices[i].active && (m.voices[i].kind is .OpenHat) && m.voices[i].choking {
@@ -51,7 +49,6 @@ test "closed hat chokes ringing open hat" {
     }
     assert choked
 
-    // After ~10ms (441 frames), open hat voice has terminated cleanly
     let tail: [f32; 1024] = [0.0; 1024]
     m.render_interleaved(mut tail)
     for i in 0..MAX_VOICES {
@@ -63,10 +60,10 @@ test "closed hat chokes ringing open hat" {
 
 test "mixer render loop performs zero heap allocations" {
     let m = Mixer.new(99)
-    m.trigger(Track.default_for(.Kick), Step.hit(124))
-    m.trigger(Track.default_for(.Snare), Step.hit(108))
-    m.trigger(Track.default_for(.ClosedHat), Step.hit(96))
-    m.trigger(Track.default_for(.Bass), Step { active: true, velocity: 112, pitch: 5 })
+    m.trigger(pattern.Track.default_for(.Kick), pattern.Step.hit(124))
+    m.trigger(pattern.Track.default_for(.Snare), pattern.Step.hit(108))
+    m.trigger(pattern.Track.default_for(.ClosedHat), pattern.Step.hit(96))
+    m.trigger(pattern.Track.default_for(.Bass), pattern.Step { active: true, velocity: 112, pitch: 5 })
     let buf: [f32; 512] = [0.0; 512]
     let before = std.perf.heap_allocs()
     render_zero_alloc_check(mut m, mut buf)

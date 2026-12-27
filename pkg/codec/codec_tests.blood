@@ -1,0 +1,66 @@
+namespace codec
+
+test "toml project round-trip preserves banks polyrhythms and p-locks" {
+    let orig = pattern.Project.starter()
+    orig.active_bank = 2
+    orig.banks[0].tracks[7].steps[2] = pattern.Step {
+        active: true,
+        velocity: 91,
+        pitch: -7,
+        decay: 25,
+        probability: 65,
+        ratchet: 3,
+    }
+    orig.banks[1].tracks[3].length = 24
+    orig.banks[1].tracks[3].steps[21] = pattern.Step {
+        active: true,
+        velocity: 111,
+        pitch: 4,
+        ratchet: 2,
+    }
+
+    let text = encode(orig)?
+    let decoded = decode(text)?
+    assert decoded.active_bank == orig.active_bank
+    for b in 0..pattern.NUM_BANKS {
+        assert decoded.banks[b].bpm == orig.banks[b].bpm
+        assert decoded.banks[b].swing == orig.banks[b].swing
+        for ti in 0..pattern.NUM_TRACKS {
+            assert decoded.banks[b].tracks[ti].kind == orig.banks[b].tracks[ti].kind
+            assert decoded.banks[b].tracks[ti].length == orig.banks[b].tracks[ti].length
+            assert decoded.banks[b].tracks[ti].volume == orig.banks[b].tracks[ti].volume
+            assert decoded.banks[b].tracks[ti].pan == orig.banks[b].tracks[ti].pan
+            assert decoded.banks[b].tracks[ti].tune == orig.banks[b].tracks[ti].tune
+            assert decoded.banks[b].tracks[ti].decay == orig.banks[b].tracks[ti].decay
+            assert decoded.banks[b].tracks[ti].tone == orig.banks[b].tracks[ti].tone
+            assert decoded.banks[b].tracks[ti].muted == orig.banks[b].tracks[ti].muted
+            assert decoded.banks[b].tracks[ti].solo == orig.banks[b].tracks[ti].solo
+            for si in 0..pattern.MAX_STEPS {
+                assert decoded.banks[b].tracks[ti].steps[si] == orig.banks[b].tracks[ti].steps[si]
+            }
+        }
+    }
+}
+
+test "hand-written minimal toml project loads cleanly" {
+    let text = """
+    active_bank = "B"
+
+    [[bank]]
+    name = "B"
+    bpm = 135
+    swing = 60
+
+    [[bank.track]]
+    voice = "BD"
+    length = 8
+    pattern = "X...x..."
+    locks = [{ step = 5, pitch = -5, ratchet = 2 }]
+    """
+    let proj = decode(text)?
+    assert proj.active_bank == 1
+    assert proj.banks[1].bpm == 135 && proj.banks[1].swing == 60
+    assert proj.banks[1].tracks[0].length == 8
+    assert proj.banks[1].tracks[0].steps[0].active && proj.banks[1].tracks[0].steps[0].velocity == 124
+    assert proj.banks[1].tracks[0].steps[4].active && proj.banks[1].tracks[0].steps[4].pitch == -5 && proj.banks[1].tracks[0].steps[4].ratchet == 2
+}

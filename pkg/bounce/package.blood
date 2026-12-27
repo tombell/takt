@@ -1,0 +1,10 @@
+/// Offline lossless 16-bit stereo FLAC bounce for `pattern.Pattern`.
+Package {
+    name: "bounce"
+    caps: []
+    deps: [
+        Dep { name: "pattern" }
+        Dep { name: "sequencer" }
+        Dep { name: "flac", source: .Blood }
+    ]
+}

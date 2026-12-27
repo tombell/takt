@@ -1,0 +1,8 @@
+/// Pure 8-voice drum synthesizer and zero-allocation stereo mixer.
+Package {
+    name: "synth"
+    caps: []
+    deps: [
+        Dep { name: "pattern" }
+    ]
+}

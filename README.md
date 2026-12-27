@@ -22,8 +22,8 @@ Requires Blood `0.0.20` and Clang 16+ on macOS (arm64).
 ```fish
 blood test
 blood check
-blood lint *.blood
-blood build -o ./takt
+blood lint app/*.blood pkg/*/*.blood
+blood build takt.main -o ./takt
 ./takt
 ```
 
@@ -65,11 +65,12 @@ Headless FLAC bounce:
 
 ## Architecture
 
-- `model.blood` — `Project`, `Pattern`, `Track`, `Step`, Euclidean generator, starter banks
-- `codec.blood` — TOML project serialization and validation (`pkg/toml`)
-- `dsp.blood` — 8-voice drum synthesizer, Cytomic 2-pole SVF, stereo mixer, oscilloscope ring
-- `engine.blood` — sample-accurate clock with swing, ratchets, probability PRNG, and background audio worker
-- `audio_out.blood` + `c/audio_macos.c` — Blood `service AudioOut` backed by a lock-free C11 SPSC ring buffer and macOS `AudioQueue` (`AudioToolbox`), plus `AudioOut.Null` for tests
-- `bounce.blood` — offline 16-bit stereo FLAC encoder (`pkg/flac`)
-- `ui.blood` — pure `pkg/tui` retained-frame interface, mouse hit targets, and keyboard controller
-- `main.blood` — CLI entry (`takt`, `takt render`, `takt --snapshot`) and scoped audio/I/O worker orchestration
+Structured as a Blood workspace (`workspace.blood`) with strict capability and FFI boundaries:
+
+- `pkg/pattern` (`caps: []`) — pure data model (`Project`, `Pattern`, `Track`, `Step`, `VoiceKind`), Euclidean rhythm generator, and starter pattern banks
+- `pkg/codec` (`caps: []`, `toml`) — hand-editable TOML project serialization and validation (`codec.encode`, `codec.decode`, `codec.Error`)
+- `pkg/synth` (`caps: []`) — 8-voice drum synthesizer, Cytomic 2-pole SVF, zero-alloc stereo mixer, and oscilloscope ring
+- `pkg/sequencer` (`caps: []`) — sample-accurate clock with swing, ratchets, probability PRNG, `sequencer.Engine`, and `sequencer.AudioOut` service (`AudioOut.Null`)
+- `pkg/bounce` (`caps: []`, `flac`) — offline lossless 16-bit stereo FLAC encoder (`bounce.to_flac`, `bounce.Error`)
+- `pkg/coreaudio` (`ffi`) — isolated macOS CoreAudio FFI boundary (`coreaudio.Macos`, `coreaudio.Live`, `c/audio_macos.c` linked with `AudioToolbox`)
+- `app/` (`takt`) — CLI entry (`takt`, `takt render`, `takt --snapshot`), scoped audio & I/O workers (`worker.blood`), and pure `pkg/tui` retained-frame interface (`ui.blood`)

@@ -1,0 +1,206 @@
+namespace sequencer
+
+pub const AUDIO_BLOCK_FRAMES: u64 = 256
+pub const AUDIO_TARGET_BUFFER_FRAMES: u64 = 1024
+
+/// Abstract audio output service so playback can run on macOS CoreAudio or in-memory in tests.
+pub shareable service AudioOut {
+    fn open(sample_rate: u32, channels: u8) -> i32;
+    fn write_frames(samples: [f32]) -> u64;
+    fn buffered_frames() -> u64;
+    fn close();
+}
+
+/// Silent no-op audio output layer for headless testing.
+pub layer AudioOut.Null: AudioOut {
+    fn open(_sample_rate: u32, _channels: u8) -> i32 { 0 }
+    fn write_frames(samples: [f32]) -> u64 { samples.len() / 2 }
+    fn buffered_frames() -> u64 { 0 }
+    fn close() { () }
+}
+
+/// Commands sent from the TUI thread to the audio worker.
+pub enum AudioCmd {
+    SetPattern { pattern: pattern.Pattern },
+    SetPlaying { playing: bool },
+    ResetClock,
+    PreviewTrack { track: u8 },
+    Stop,
+}
+
+/// Compact 64-sample waveform snapshot shared from audio thread to TUI oscilloscope.
+pub struct ScopeSnapshot {
+    pub samples: [f32; 64] = [0.0; 64]
+    pub pos: u64 = 0
+}
+
+/// Computes the exact sample duration of 16th-note step `step_index` at `bpm` and `swing` (`50..=75`).
+/// Even/odd step pairs always sum to the exact 8th-note length so there is zero long-term drift.
+pub fn step_duration_samples(bpm: u16, swing: u8, step_index: u64) -> u64 {
+    let safe_bpm = pattern.clamp_u16(bpm, pattern.MIN_BPM, pattern.MAX_BPM).to_u64()
+    let safe_swing = pattern.clamp_u8(swing, pattern.MIN_SWING, pattern.MAX_SWING).to_u64()
+    let pair_samples = (30u64 * pattern.SAMPLE_RATE.to_u64()) / safe_bpm
+    let even_len = (pair_samples * safe_swing) / 100u64
+    let safe_even = if even_len < 64 { 64u64 } else { even_len }
+    if (step_index & 1) == 0 {
+        safe_even
+    } else if pair_samples > safe_even + 64 {
+        pair_samples - safe_even
+    } else {
+        64u64
+    }
+}
+
+/// Sample-accurate polyrhythmic beat sequencer engine with swing, probability, and ratchets.
+pub struct Engine {
+    pub pattern: pattern.Pattern
+    pub mixer: synth.Mixer
+    pub prob_rng: synth.Rng
+    pub playing: bool = false
+    pub global_step: u64 = 0
+    pub samples_until_step: u64 = 0
+    pub step_len_samples: u64 = 0
+    pub ratchet_remaining: [u8; 8] = [0; 8]
+    pub ratchet_interval: [u64; 8] = [0; 8]
+    pub ratchet_countdown: [u64; 8] = [0; 8]
+    pub ratchet_step: [pattern.Step; 8] = [pattern.Step {}; 8]
+}
+
+pub fn Engine.new(pat: pattern.Pattern, seed: u64) -> Engine {
+    Engine {
+        pattern: pat.clone(),
+        mixer: synth.Mixer.new(seed ^ 0x517c_c1b7_2722_0a95),
+        prob_rng: synth.Rng.seeded(seed),
+    }
+}
+
+pub fn Engine.set_playing(mut e: Engine, playing: bool) {
+    if playing && !e.playing {
+        e.playing = true
+        e.samples_until_step = 0
+    } else if !playing {
+        e.playing = false
+        for i in 0..pattern.NUM_TRACKS {
+            e.ratchet_remaining[i] = 0
+        }
+    }
+}
+
+pub fn Engine.reset_clock(mut e: Engine) {
+    e.global_step = 0
+    e.samples_until_step = 0
+    for i in 0..pattern.NUM_TRACKS {
+        e.ratchet_remaining[i] = 0
+    }
+}
+
+pub fn Engine.preview_track(mut e: Engine, track_idx: u64) {
+    if track_idx >= pattern.NUM_TRACKS { return }
+    e.mixer.trigger(e.pattern.tracks[track_idx], pattern.Step.hit(112))
+}
+
+priv fn Engine.fire_step(mut e: Engine) {
+    let step_idx = e.global_step
+    let dur = step_duration_samples(e.pattern.bpm, e.pattern.swing, step_idx)
+    e.step_len_samples = dur
+    e.samples_until_step = dur
+
+    for ti in 0..pattern.NUM_TRACKS {
+        e.ratchet_remaining[ti] = 0
+        if !e.pattern.track_audible(ti) { continue }
+        let local_step = e.pattern.tracks[ti].active_step_for(step_idx)
+        let st = e.pattern.tracks[ti].steps[local_step]
+        if !st.active { continue }
+        if !e.prob_rng.roll_percent(st.probability) { continue }
+
+        e.mixer.trigger(e.pattern.tracks[ti], st)
+        let r = pattern.clamp_u8(st.ratchet, 1, 4)
+        if r > 1 {
+            let interval = dur / r.to_u64()
+            if interval > 0 {
+                e.ratchet_remaining[ti] = r - 1
+                e.ratchet_interval[ti] = interval
+                e.ratchet_countdown[ti] = interval
+                e.ratchet_step[ti] = st
+            }
+        }
+    }
+
+    e.global_step = step_idx + 1
+}
+
+/// Renders one interleaved stereo `f32` block (`out_lr.len() / 2` frames) with sample-accurate
+/// step and ratchet timing and zero heap allocations.
+pub fn Engine.render_block(mut e: Engine, mut out_lr: [f32]) {
+    let total_frames = out_lr.len() / 2
+    let pos: u64 = 0
+
+    while pos < total_frames {
+        if e.playing && e.samples_until_step == 0 {
+            e.fire_step()
+        }
+        for ti in 0..pattern.NUM_TRACKS {
+            if e.ratchet_remaining[ti] > 0 && e.ratchet_countdown[ti] == 0 {
+                if e.pattern.track_audible(ti) {
+                    let st = e.ratchet_step[ti]
+                    let decayed_vel = pattern.clamp_u8((st.velocity.to_u64() * 88 / 100).to_u8(), 20, 127)
+                    let sub_st = pattern.Step { velocity: decayed_vel, ..st }
+                    e.mixer.trigger(e.pattern.tracks[ti], sub_st)
+                }
+                e.ratchet_remaining[ti] = e.ratchet_remaining[ti] - 1
+                e.ratchet_countdown[ti] = e.ratchet_interval[ti]
+            }
+        }
+
+        let chunk = total_frames - pos
+        if e.playing && e.samples_until_step < chunk {
+            chunk = e.samples_until_step
+        }
+        for ti in 0..pattern.NUM_TRACKS {
+            if e.ratchet_remaining[ti] > 0 && e.ratchet_countdown[ti] < chunk {
+                chunk = e.ratchet_countdown[ti]
+            }
+        }
+        if chunk == 0 { chunk = 1 }
+
+        e.mixer.render_interleaved(mut out_lr[pos * 2..(pos + chunk) * 2])
+
+        if e.playing {
+            e.samples_until_step = if e.samples_until_step > chunk { e.samples_until_step - chunk } else { 0 }
+        }
+        for ti in 0..pattern.NUM_TRACKS {
+            if e.ratchet_remaining[ti] > 0 {
+                e.ratchet_countdown[ti] = if e.ratchet_countdown[ti] > chunk { e.ratchet_countdown[ti] - chunk } else { 0 }
+            }
+        }
+
+        pos = pos + chunk
+    }
+}
+
+/// Packs `(playing, global_step)` into a single atomic `u64` for lock-free UI reads.
+pub fn pack_transport(playing: bool, global_step: u64) -> u64 {
+    let hi: u64 = if playing { 1u64 << 63 } else { 0u64 }
+    hi | (global_step & 0x7fff_ffff_ffff_ffff)
+}
+
+/// Unpacks `(playing, global_step)` from the atomic transport word.
+pub fn unpack_transport(word: u64) -> (bool, u64) {
+    let playing = (word >> 63) != 0
+    let step = word & 0x7fff_ffff_ffff_ffff
+    (playing, step)
+}
+
+/// Packs stereo L/R peak permilles (`0..=1000` each) into one atomic `u64`.
+pub fn pack_meters(peak_l: f32, peak_r: f32) -> u64 {
+    let l = std.f64.clamp(peak_l.to_f64() * 1000.0, 0.0, 1000.0).to_u64()
+    let r = std.f64.clamp(peak_r.to_f64() * 1000.0, 0.0, 1000.0).to_u64()
+    (l << 16) | r
+}
+
+/// Unpacks stereo L/R peak permilles (`0..=1000`).
+pub fn unpack_meters(word: u64) -> (u16, u16) {
+    let l = ((word >> 16) & 0xffff).to_u16()
+    let r = (word & 0xffff).to_u16()
+    (l, r)
+}

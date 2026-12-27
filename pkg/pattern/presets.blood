@@ -1,0 +1,118 @@
+namespace pattern
+
+/// Bank A: 124 BPM punchy house groove with p-locked sub bass and ghost notes.
+priv fn starter_house_pattern() -> Pattern {
+    let p = Pattern.empty(124, 55)
+    p.tracks[0].steps[0] = Step.hit(124)
+    p.tracks[0].steps[4] = Step.hit(116)
+    p.tracks[0].steps[8] = Step.hit(124)
+    p.tracks[0].steps[12] = Step.hit(118)
+    p.tracks[0].steps[15] = Step { active: true, velocity: 64, probability: 45 }
+
+    p.tracks[1].steps[4] = Step.hit(108)
+    p.tracks[1].steps[12] = Step.hit(114)
+    p.tracks[1].steps[14] = Step { active: true, velocity: 52, decay: -15, probability: 65 }
+
+    p.tracks[2].steps[4] = Step.hit(104)
+    p.tracks[2].steps[12] = Step.hit(112)
+
+    p.tracks[3].steps[0] = Step.hit(86)
+    p.tracks[3].steps[2] = Step.hit(110)
+    p.tracks[3].steps[4] = Step.hit(78)
+    p.tracks[3].steps[6] = Step.hit(106)
+    p.tracks[3].steps[8] = Step.hit(88)
+    p.tracks[3].steps[10] = Step.hit(110)
+    p.tracks[3].steps[12] = Step.hit(78)
+    p.tracks[3].steps[15] = Step { active: true, velocity: 82, ratchet: 2, probability: 75 }
+
+    p.tracks[4].steps[2] = Step.hit(96)
+    p.tracks[4].steps[10] = Step.hit(100)
+
+    p.tracks[5].steps[11] = Step { active: true, velocity: 88, pitch: -2 }
+    p.tracks[5].steps[14] = Step { active: true, velocity: 74, pitch: 3, probability: 70 }
+
+    p.tracks[6].steps[3] = Step.hit(76)
+    p.tracks[6].steps[9] = Step { active: true, velocity: 84, pitch: 2 }
+
+    p.tracks[7].steps[0] = Step { active: true, velocity: 112, pitch: 0, decay: 10 }
+    p.tracks[7].steps[3] = Step { active: true, velocity: 96, pitch: 3 }
+    p.tracks[7].steps[6] = Step { active: true, velocity: 100, pitch: 5 }
+    p.tracks[7].steps[10] = Step { active: true, velocity: 108, pitch: 7, decay: 15 }
+    p.tracks[7].steps[13] = Step { active: true, velocity: 92, pitch: 10 }
+    p.tracks[7].steps[15] = Step { active: true, velocity: 86, pitch: 7, decay: -15 }
+    p
+}
+
+/// Bank B: 132 BPM broken electro / breakbeat with ratcheted hats and pitched toms.
+priv fn starter_break_pattern() -> Pattern {
+    let p = Pattern.empty(132, 52)
+    p.tracks[0].steps[0] = Step.hit(126)
+    p.tracks[0].steps[3] = Step.hit(98)
+    p.tracks[0].steps[6] = Step.hit(112)
+    p.tracks[0].steps[10] = Step.hit(122)
+
+    p.tracks[1].steps[4] = Step.hit(122)
+    p.tracks[1].steps[7] = Step { active: true, velocity: 58, decay: -20 }
+    p.tracks[1].steps[12] = Step.hit(124)
+    p.tracks[1].steps[15] = Step { active: true, velocity: 68, ratchet: 2, probability: 80 }
+
+    p.tracks[2].steps[12] = Step.hit(96)
+
+    for i in 0..16u64 {
+        if i % 2 == 0 {
+            p.tracks[3].steps[i] = Step.hit(98)
+        }
+    }
+    p.tracks[3].steps[13] = Step { active: true, velocity: 88, ratchet: 3 }
+
+    p.tracks[4].steps[14] = Step.hit(94)
+
+    p.tracks[5].steps[9] = Step { active: true, velocity: 92, pitch: 5 }
+    p.tracks[5].steps[11] = Step { active: true, velocity: 96, pitch: 0 }
+
+    p.tracks[6].steps[2] = Step.hit(86)
+    p.tracks[6].steps[8] = Step { active: true, velocity: 82, pitch: 5 }
+
+    p.tracks[7].steps[0] = Step { active: true, velocity: 116, pitch: 0, decay: 20 }
+    p.tracks[7].steps[6] = Step { active: true, velocity: 104, pitch: -2 }
+    p.tracks[7].steps[10] = Step { active: true, velocity: 112, pitch: 5 }
+    p.tracks[7].steps[14] = Step { active: true, velocity: 96, pitch: 3, decay: -10 }
+    p
+}
+
+/// Bank C: 118 BPM polyrhythmic showcase (16 / 12 / 7 / 9 step loops).
+priv fn starter_polyrhythm_pattern() -> Pattern {
+    let p = Pattern.empty(118, 56)
+    p.tracks[0].length = 16
+    p.tracks[0].steps[0] = Step.hit(124)
+    p.tracks[0].steps[4] = Step.hit(110)
+    p.tracks[0].steps[8] = Step.hit(122)
+    p.tracks[0].steps[12] = Step.hit(110)
+
+    p.tracks[1].length = 16
+    p.tracks[1].steps[4] = Step.hit(108)
+    p.tracks[1].steps[12] = Step.hit(112)
+
+    p.tracks[2].length = 12
+    apply_euclidean(mut p.tracks[2], 3, 2)
+
+    p.tracks[3].length = 12
+    apply_euclidean(mut p.tracks[3], 7, 0)
+
+    p.tracks[4].length = 8
+    p.tracks[4].steps[6] = Step.hit(88)
+
+    p.tracks[5].length = 9
+    p.tracks[5].steps[0] = Step { active: true, velocity: 90, pitch: 0 }
+    p.tracks[5].steps[4] = Step { active: true, velocity: 84, pitch: 5 }
+
+    p.tracks[6].length = 7
+    apply_euclidean(mut p.tracks[6], 3, 1)
+
+    p.tracks[7].length = 9
+    p.tracks[7].steps[0] = Step { active: true, velocity: 110, pitch: 0 }
+    p.tracks[7].steps[2] = Step { active: true, velocity: 94, pitch: 7 }
+    p.tracks[7].steps[5] = Step { active: true, velocity: 100, pitch: 5 }
+    p.tracks[7].steps[7] = Step { active: true, velocity: 92, pitch: 3 }
+    p
+}

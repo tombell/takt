@@ -1,23 +1,23 @@
-namespace takt
+namespace codec
 
 @derive(Eq, Show)
-pub struct CodecError {
+pub struct Error {
     pub msg: str
 }
 
-/// Encodes a full `Project` (all 4 banks) into canonical, hand-editable TOML.
-pub fn encode_project_toml(proj: Project) -> str fails { CodecError } {
+/// Encodes a full `pattern.Project` (all 4 banks) into canonical, hand-editable TOML.
+pub fn encode(proj: pattern.Project) -> str fails { Error } {
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_str("# takt sequencer project\n")
     out.push_str("version = 1\n")
     out.push_str("active_bank = \"")
-    out.push_str(bank_name(proj.active_bank))
+    out.push_str(pattern.bank_name(proj.active_bank))
     out.push_str("\"\n")
 
-    for b in 0..NUM_BANKS {
+    for b in 0..pattern.NUM_BANKS {
         out.push_str("\n[[bank]]\n")
         out.push_str("name = \"")
-        out.push_str(bank_name(b.to_u8()))
+        out.push_str(pattern.bank_name(b.to_u8()))
         out.push_str("\"\n")
         out.push_str("bpm = ")
         out.push_u64(proj.banks[b].bpm.to_u64())
@@ -25,8 +25,8 @@ pub fn encode_project_toml(proj: Project) -> str fails { CodecError } {
         out.push_u64(proj.banks[b].swing.to_u64())
         out.push_str("\n")
 
-        for ti in 0..NUM_TRACKS {
-            let len = clamp_u8(proj.banks[b].tracks[ti].length, 1, 32).to_u64()
+        for ti in 0..pattern.NUM_TRACKS {
+            let len = pattern.clamp_u8(proj.banks[b].tracks[ti].length, 1, 32).to_u64()
             out.push_str("\n[[bank.track]]\n")
             out.push_str("voice = \"")
             out.push_str(proj.banks[b].tracks[ti].kind.short_name())
@@ -61,7 +61,7 @@ pub fn encode_project_toml(proj: Project) -> str fails { CodecError } {
             }
             out.push_str("\"\n")
 
-            let has_detail = for si in 0..MAX_STEPS {
+            let has_detail = for si in 0..pattern.MAX_STEPS {
                 if needs_step_detail(proj.banks[b].tracks[ti].steps[si], si < len) {
                     break true
                 }
@@ -70,7 +70,7 @@ pub fn encode_project_toml(proj: Project) -> str fails { CodecError } {
             }
             if has_detail {
                 out.push_str("locks = [\n")
-                for si in 0..MAX_STEPS {
+                for si in 0..pattern.MAX_STEPS {
                     let s = proj.banks[b].tracks[ti].steps[si]
                     if !needs_step_detail(s, si < len) { continue }
                     out.push_str("  { step = ")
@@ -102,12 +102,11 @@ pub fn encode_project_toml(proj: Project) -> str fails { CodecError } {
         }
     }
 
-    let raw = try { out.to_str()? } catch { std.Malformed { .. } => fail CodecError { msg: "invalid UTF-8 while encoding TOML" } }
-    // Validate our generated TOML through pkg/toml so invalid output is never written.
+    let raw = try { out.to_str()? } catch { std.Malformed { .. } => fail Error { msg: "invalid UTF-8 while encoding TOML" } }
     try {
         toml.check(raw)?
     } catch {
-        toml.Error { line, msg, .. } => fail CodecError { msg: "generated TOML failed check at line $line: $msg" }
+        toml.Error { line, msg, .. } => fail Error { msg: "generated TOML failed check at line $line: $msg" }
     }
     raw
 }
@@ -116,7 +115,7 @@ priv fn canonical_vel_for_glyph(vel: u8) -> u8 {
     if vel >= 115 { 124 } else if vel < 75 { 56 } else { 100 }
 }
 
-priv fn needs_step_detail(s: Step, in_len: bool) -> bool {
+priv fn needs_step_detail(s: pattern.Step, in_len: bool) -> bool {
     if !in_len {
         return s.active || s.has_plock()
     }
@@ -125,52 +124,52 @@ priv fn needs_step_detail(s: Step, in_len: bool) -> bool {
     false
 }
 
-/// Decodes a `Project` from TOML text. Missing banks default to empty patterns.
-pub fn decode_project_toml(text: str) -> Project fails { CodecError } {
+/// Decodes a `pattern.Project` from TOML text. Missing banks default to empty patterns.
+pub fn decode(text: str) -> pattern.Project fails { Error } {
     let doc = try {
         toml.parse(text)?
     } catch {
-        toml.Error { line, col, msg, .. } => fail CodecError { msg: "TOML parse error at $line:$col: $msg" }
+        toml.Error { line, col, msg, .. } => fail Error { msg: "TOML parse error at $line:$col: $msg" }
     }
 
-    let proj = Project {
+    let proj = pattern.Project {
         active_bank: 0,
         banks: [
-            Pattern.empty(124, 50),
-            Pattern.empty(124, 50),
-            Pattern.empty(124, 50),
-            Pattern.empty(124, 50),
+            pattern.Pattern.empty(124, 50),
+            pattern.Pattern.empty(124, 50),
+            pattern.Pattern.empty(124, 50),
+            pattern.Pattern.empty(124, 50),
         ],
     }
 
     if doc.get_str("active_bank") is .Some(ab) {
-        if bank_from_name(ab) is .Some(bi) {
+        if pattern.bank_from_name(ab) is .Some(bi) {
             proj.active_bank = bi
         }
     }
 
     let .Some(bank_items) = doc.get_array("bank") else {
-        fail CodecError { msg: "missing [[bank]] sections" }
+        fail Error { msg: "missing [[bank]] sections" }
     }
 
     let n_banks = bank_items.len()
     for bi in 0..n_banks {
         let bv = bank_items[bi].clone()
         let slot: u64 = if bv.get_str("name") is .Some(nm) {
-            match bank_from_name(nm) {
+            match pattern.bank_from_name(nm) {
                 .Some(idx) => idx.to_u64(),
                 .None => bi,
             }
         } else {
             bi
         }
-        if slot >= NUM_BANKS { continue }
+        if slot >= pattern.NUM_BANKS { continue }
 
         let bpm_i = bv.get_int("bpm") ?? 124
         let swing_i = bv.get_int("swing") ?? 50
-        let pat = Pattern.empty(
-            clamp_i64(bpm_i, MIN_BPM.to_i64(), MAX_BPM.to_i64()).to_u16(),
-            clamp_i64(swing_i, MIN_SWING.to_i64(), MAX_SWING.to_i64()).to_u8(),
+        let pat = pattern.Pattern.empty(
+            pattern.clamp_i64(bpm_i, pattern.MIN_BPM.to_i64(), pattern.MAX_BPM.to_i64()).to_u16(),
+            pattern.clamp_i64(swing_i, pattern.MIN_SWING.to_i64(), pattern.MAX_SWING.to_i64()).to_u8(),
         )
 
         if bv.get_array("track") is .Some(track_items) {
@@ -178,38 +177,38 @@ pub fn decode_project_toml(text: str) -> Project fails { CodecError } {
             for ti in 0..n_tr {
                 let tv = track_items[ti].clone()
                 let kind = if tv.get_str("voice") is .Some(vn) {
-                    match VoiceKind.from_name(vn) {
+                    match pattern.VoiceKind.from_name(vn) {
                         .Some(k) => k,
-                        .None => VoiceKind.from_index(ti),
+                        .None => pattern.VoiceKind.from_index(ti),
                     }
                 } else {
-                    VoiceKind.from_index(ti)
+                    pattern.VoiceKind.from_index(ti)
                 }
                 let tr_idx = kind.to_index()
-                if tr_idx >= NUM_TRACKS { continue }
-                let tr = Track.default_for(kind)
-                if tv.get_int("length") is .Some(v) { tr.length = clamp_i64(v, 1, 32).to_u8() }
-                if tv.get_int("volume") is .Some(v) { tr.volume = clamp_i64(v, 0, 100).to_u8() }
-                if tv.get_int("pan") is .Some(v) { tr.pan = clamp_i64(v, -64, 64).to_i8() }
-                if tv.get_int("tune") is .Some(v) { tr.tune = clamp_i64(v, -12, 12).to_i8() }
-                if tv.get_int("decay") is .Some(v) { tr.decay = clamp_i64(v, 10, 100).to_u8() }
-                if tv.get_int("tone") is .Some(v) { tr.tone = clamp_i64(v, 0, 100).to_u8() }
+                if tr_idx >= pattern.NUM_TRACKS { continue }
+                let tr = pattern.Track.default_for(kind)
+                if tv.get_int("length") is .Some(v) { tr.length = pattern.clamp_i64(v, 1, 32).to_u8() }
+                if tv.get_int("volume") is .Some(v) { tr.volume = pattern.clamp_i64(v, 0, 100).to_u8() }
+                if tv.get_int("pan") is .Some(v) { tr.pan = pattern.clamp_i64(v, -64, 64).to_i8() }
+                if tv.get_int("tune") is .Some(v) { tr.tune = pattern.clamp_i64(v, -12, 12).to_i8() }
+                if tv.get_int("decay") is .Some(v) { tr.decay = pattern.clamp_i64(v, 10, 100).to_u8() }
+                if tv.get_int("tone") is .Some(v) { tr.tone = pattern.clamp_i64(v, 0, 100).to_u8() }
                 if tv.get_bool("muted") is .Some(v) { tr.muted = v }
                 if tv.get_bool("solo") is .Some(v) { tr.solo = v }
 
                 if tv.get_str("pattern") is .Some(pstr) {
                     let pb: [u8] = pstr
-                    let plen = if pb.len() > MAX_STEPS { MAX_STEPS } else { pb.len() }
+                    let plen = if pb.len() > pattern.MAX_STEPS { pattern.MAX_STEPS } else { pb.len() }
                     for si in 0..plen {
                         let ch = pb[si]
                         if ch == 'X' {
-                            tr.steps[si] = Step.hit(124)
+                            tr.steps[si] = pattern.Step.hit(124)
                         } else if ch == 'x' {
-                            tr.steps[si] = Step.hit(100)
+                            tr.steps[si] = pattern.Step.hit(100)
                         } else if ch == 'g' || ch == 'o' {
-                            tr.steps[si] = Step.hit(56)
+                            tr.steps[si] = pattern.Step.hit(56)
                         } else {
-                            tr.steps[si] = Step.off()
+                            tr.steps[si] = pattern.Step.off()
                         }
                     }
                 }
@@ -218,35 +217,35 @@ pub fn decode_project_toml(text: str) -> Project fails { CodecError } {
                     for li in 0..locks.len() {
                         let lv = locks[li].clone()
                         let .Some(step1) = lv.get_int("step") else { continue }
-                        if step1 < 1 || step1 > MAX_STEPS.to_i64() { continue }
+                        if step1 < 1 || step1 > pattern.MAX_STEPS.to_i64() { continue }
                         let si = (step1 - 1).to_u64()
                         let cur = tr.steps[si]
                         let active = cur.active
                         let velocity = cur.velocity
                         if lv.get_int("vel") is .Some(v) {
-                            let cv = clamp_i64(v, 0, 127).to_u8()
+                            let cv = pattern.clamp_i64(v, 0, 127).to_u8()
                             if cv > 0 {
                                 active = true
                                 velocity = cv
                             }
                         }
                         let pitch = match lv.get_int("pitch") {
-                            .Some(v) => clamp_i64(v, -24, 24).to_i8(),
+                            .Some(v) => pattern.clamp_i64(v, -24, 24).to_i8(),
                             .None => cur.pitch,
                         }
                         let decay = match lv.get_int("decay") {
-                            .Some(v) => clamp_i64(v, -50, 50).to_i8(),
+                            .Some(v) => pattern.clamp_i64(v, -50, 50).to_i8(),
                             .None => cur.decay,
                         }
                         let probability = match lv.get_int("prob") {
-                            .Some(v) => clamp_i64(v, 0, 100).to_u8(),
+                            .Some(v) => pattern.clamp_i64(v, 0, 100).to_u8(),
                             .None => cur.probability,
                         }
                         let ratchet = match lv.get_int("ratchet") {
-                            .Some(v) => clamp_i64(v, 1, 4).to_u8(),
+                            .Some(v) => pattern.clamp_i64(v, 1, 4).to_u8(),
                             .None => cur.ratchet,
                         }
-                        tr.steps[si] = Step { active, velocity, pitch, decay, probability, ratchet }
+                        tr.steps[si] = pattern.Step { active, velocity, pitch, decay, probability, ratchet }
                     }
                 }
 

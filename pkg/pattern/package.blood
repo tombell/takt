@@ -1,0 +1,5 @@
+/// Pure sequencer data model, Euclidean rhythms, and starter pattern banks.
+Package {
+    name: "pattern"
+    caps: []
+}

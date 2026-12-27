@@ -1,0 +1,61 @@
+namespace takt
+
+test "audio worker drains commands under AudioOut.Null without hardware" {
+    provide { sequencer.AudioOut.Null, std.tasks.Tasks = std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let wch = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wch)
+        let waker = wch.waker()
+
+        let ch = std.sync.Channel.new<sequencer.AudioCmd>(16)
+        let sink = ch.sink()
+        let ui_ch = std.sync.Channel.new<UiMsg>(16)
+        let ui_sink = ui_ch.sink()
+        let transport = std.sync.Shared.new_atomic<u64>(0)
+        let meters = std.sync.Shared.new_atomic<u64>(0)
+        let scope_s = std.sync.Shared.new_mutex<sequencer.ScopeSnapshot>(sequencer.ScopeSnapshot {})
+        let ready = std.sync.Shared.new_atomic<u64>(0)
+
+        let starter = pattern.Project.starter()
+        let got_tick: Option<UiMsg> = .None
+        scope {
+            let t_worker = fork {
+                let uis = ui_sink.share()
+                let ts = transport.share()
+                let ms = meters.share()
+                let ss = scope_s.share()
+                let rs = ready.share()
+                run_audio_worker(
+                    starter.banks[0],
+                    ch,
+                    move uis,
+                    move ts,
+                    move ms,
+                    move ss,
+                    move rs,
+                    waker,
+                )
+            }
+            let _ = sink.send(sequencer.AudioCmd.SetPlaying { playing: true })
+            let _ = sink.send(sequencer.AudioCmd.PreviewTrack { track: 0 })
+            got_tick = try {
+                .Some(ui_ch.recv()?)
+            } catch {
+                std.sync.ChannelClosed { .. } => .None,
+            }
+            let _ = sink.send(sequencer.AudioCmd.Stop)
+            std.sync.Sink.release(move sink)
+            std.tasks.Task.join_ok(move t_worker)
+        }
+
+        let ready_val = atomic_load(ready)
+        std.sync.Sink.release(move ui_sink)
+        std.sync.Channel.release(move ui_ch)
+        std.sync.Channel.release(move ch)
+        std.sync.Shared.release_atomic(move transport)
+        std.sync.Shared.release_atomic(move meters)
+        std.sync.Shared.release_mutex(move scope_s)
+        std.sync.Shared.release_atomic(move ready)
+        assert got_tick == .Some(UiMsg.AudioTick)
+        assert ready_val == 1
+    }
+}

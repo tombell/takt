@@ -1,0 +1,20 @@
+/// Isolated macOS CoreAudio (`AudioToolbox`) FFI boundary implementing `sequencer.AudioOut`.
+Package {
+    name: "coreaudio"
+    caps: []
+    deps: [
+        Dep { name: "sequencer" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "takt_audio_open",
+            "takt_audio_write",
+            "takt_audio_buffered",
+            "takt_audio_close",
+        ]
+        macos: Link {
+            c_sources: ["c/audio_macos.c"]
+            frameworks: ["AudioToolbox"]
+        }
+    }
+}

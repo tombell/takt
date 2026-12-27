@@ -1,0 +1,22 @@
+namespace coreaudio
+
+/// Raw C FFI bindings to the minimal macOS AudioToolbox ring-buffer shim (`c/audio_macos.c`).
+/// Thread-safe: SPSC ring uses C11 acquire/release atomics and is driven by the audio worker.
+pub shareable extern service Macos {
+    @target(os: "macos")
+    fn open(sample_rate: u32, channels: u8) -> i32 = "takt_audio_open";
+    @target(os: "macos")
+    fn write_frames(samples: [f32]) -> u64 = "takt_audio_write";
+    @target(os: "macos")
+    fn buffered_frames() -> u64 = "takt_audio_buffered";
+    @target(os: "macos")
+    fn close() = "takt_audio_close";
+}
+
+/// Production macOS AudioToolbox layer implementing `sequencer.AudioOut`.
+pub layer Live: sequencer.AudioOut needs { Macos } {
+    fn open(sample_rate: u32, channels: u8) -> i32 { Macos.open(sample_rate, channels) }
+    fn write_frames(samples: [f32]) -> u64 { Macos.write_frames(samples) }
+    fn buffered_frames() -> u64 { Macos.buffered_frames() }
+    fn close() { Macos.close() }
+}

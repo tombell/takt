@@ -1,0 +1,9 @@
+/// Sample-accurate polyrhythmic sequencer clock, swing, ratchets, and `AudioOut` service.
+Package {
+    name: "sequencer"
+    caps: []
+    deps: [
+        Dep { name: "pattern" }
+        Dep { name: "synth" }
+    ]
+}

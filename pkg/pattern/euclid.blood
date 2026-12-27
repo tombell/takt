@@ -1,0 +1,56 @@
+namespace pattern
+
+/// Computes an evenly spaced Euclidean rhythm of `pulses` hits over `steps` slots,
+/// rotated right by `rotation`. Returns a fixed 32-element mask.
+pub fn euclidean_mask(pulses: u8, steps: u8, rotation: u8) -> [bool; 32] {
+    let out: [bool; 32] = [false; 32]
+    let n = clamp_u8(steps, 1, 32).to_u64()
+    let k = if pulses.to_u64() > n { n } else { pulses.to_u64() }
+    if k == 0 { return out }
+    let rot = rotation.to_u64() % n
+    for i in 0..n {
+        if (i * k) % n < k {
+            let pos = (i + rot) % n
+            out[pos] = true
+        }
+    }
+    out
+}
+
+/// Applies an Euclidean rhythm to `t`, preserving any existing p-locks on active steps.
+pub fn apply_euclidean(mut t: Track, pulses: u8, rotation: u8) {
+    let len = clamp_u8(t.length, 1, 32)
+    let k = if pulses > len { len } else { pulses }
+    let rot = rotation % len
+    let mask = euclidean_mask(k, len, rot)
+    for i in 0..len.to_u64() {
+        if mask[i] {
+            let v: u8 = if i % 4 == 0 { 118 } else { 96 }
+            let cur = t.steps[i]
+            t.steps[i] = Step { active: true, velocity: if cur.active { cur.velocity } else { v }, ..cur }
+        } else {
+            t.steps[i] = Step { active: false, ..t.steps[i] }
+        }
+    }
+    t.euclid_pulses = k
+    t.euclid_rot = rot
+}
+
+/// Cycles the track's Euclidean hit density through musically useful pulse counts.
+pub fn cycle_euclidean(mut t: Track) {
+    let len = clamp_u8(t.length, 1, 32)
+    let next_p: u8 = if t.euclid_pulses == 0 {
+        if len >= 8 { 3 } else { 1 }
+    } else if t.euclid_pulses < 5 && 5 <= len {
+        5
+    } else if t.euclid_pulses < 7 && 7 <= len {
+        7
+    } else if t.euclid_pulses < 9 && 9 <= len {
+        9
+    } else if t.euclid_pulses < 11 && 11 <= len {
+        11
+    } else {
+        0
+    }
+    apply_euclidean(mut t, next_p, t.euclid_rot)
+}

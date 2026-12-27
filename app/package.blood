@@ -1,0 +1,19 @@
+/// `takt` interactive TUI drum machine and headless FLAC renderer.
+Package {
+    name: "takt"
+    version: "0.1.0"
+    entry: "takt.main"
+    deps: [
+        Dep { name: "pattern" }
+        Dep { name: "codec" }
+        Dep { name: "synth" }
+        Dep { name: "sequencer" }
+        Dep { name: "bounce" }
+        Dep { name: "coreaudio", allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    // No C symbols of its own: enables `tui.run` and worker tests to wire `std.os.Libc`.
+    ffi: Ffi {}
+}

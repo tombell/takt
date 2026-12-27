@@ -1,4 +1,4 @@
-namespace takt
+namespace synth
 
 pub const MAX_VOICES: u64 = 16
 pub const SCOPE_SAMPLES: u64 = 64
@@ -46,7 +46,7 @@ pub fn Rng.roll_percent(mut r: Rng, percent: u8) -> bool {
 /// Active synthesizer voice state (flat inline struct for zero-alloc mixing).
 pub struct Voice {
     pub active: bool = false
-    pub kind: VoiceKind = VoiceKind.Kick
+    pub kind: pattern.VoiceKind = pattern.VoiceKind.Kick
     pub age: u64 = 0
     pub phase: f64 = 0.0
     pub phase2: f64 = 0.0
@@ -76,11 +76,8 @@ priv fn exp_decay_coeff(tau_sec: f64) -> f64 {
     std.f64.exp(-1.0 / (safe_tau * SR))
 }
 
-/// Computes equal-power stereo gains from track volume (`0..=100`), velocity (`0..=127`),
-/// and pan (`-64..=64`).
 priv fn stereo_gains(volume: u8, velocity: u8, pan: i8) -> (f64, f64) {
     let amp = (volume.to_f64() / 100.0) * (velocity.to_f64() / 127.0)
-    // Equal-power pan law over [0, PI/2]
     let p_norm = (pan.to_f64() + 64.0) / 128.0
     let p_clamped = std.f64.clamp(p_norm, 0.0, 1.0)
     let angle = p_clamped * (PI * 0.5)
@@ -111,9 +108,7 @@ pub fn Mixer.new(seed: u64) -> Mixer {
     Mixer { rng: Rng.seeded(seed) }
 }
 
-/// Finds a free voice slot, or steals the oldest / quietest voice.
-priv fn Mixer.alloc_slot(m: Mixer, kind: VoiceKind) -> u64 {
-    // Re-triggering monophonic voices (Bass or Kick) cleanly steals the same kind first.
+priv fn Mixer.alloc_slot(m: Mixer, kind: pattern.VoiceKind) -> u64 {
     if kind is .Bass {
         for i in 0..MAX_VOICES {
             if m.voices[i].active && (m.voices[i].kind is .Bass) {
@@ -138,8 +133,7 @@ priv fn Mixer.alloc_slot(m: Mixer, kind: VoiceKind) -> u64 {
 }
 
 /// Triggers a drum/synth voice from track defaults plus per-step p-locks.
-pub fn Mixer.trigger(mut m: Mixer, track: Track, step: Step) {
-    // Closed hat smoothly chokes any ringing open hat, like an analog drum machine.
+pub fn Mixer.trigger(mut m: Mixer, track: pattern.Track, step: pattern.Step) {
     if track.kind is .ClosedHat {
         for i in 0..MAX_VOICES {
             if m.voices[i].active && (m.voices[i].kind is .OpenHat) {
@@ -152,8 +146,8 @@ pub fn Mixer.trigger(mut m: Mixer, track: Track, step: Step) {
     let (gain_l, gain_r) = stereo_gains(track.volume, step.velocity, track.pan)
     let semi = track.tune.to_f64() + step.pitch.to_f64()
     let pr = pitch_ratio(semi)
-    let eff_decay = clamp_i64(track.decay.to_i64() + step.decay.to_i64(), 6, 120).to_f64() / 100.0
-    let tone = clamp_u8(track.tone, 0, 100).to_f64() / 100.0
+    let eff_decay = pattern.clamp_i64(track.decay.to_i64() + step.decay.to_i64(), 6, 120).to_f64() / 100.0
+    let tone = pattern.clamp_u8(track.tone, 0, 100).to_f64() / 100.0
 
     let v = match track.kind {
         .Kick => Voice {
@@ -270,7 +264,6 @@ priv fn svf_step(mut ic1eq: f64, mut ic2eq: f64, input: f64, cutoff_hz: f64, q: 
     (v2, v1, hp)
 }
 
-/// Advances one voice by one sample and returns its mono output.
 priv fn voice_tick(mut v: Voice, mut rng: Rng) -> f64 {
     if !v.active { return 0.0 }
 
@@ -306,7 +299,6 @@ priv fn voice_tick(mut v: Voice, mut rng: Rng) -> f64 {
             std.f64.tanh(mix * 1.25)
         },
         .Clap => {
-            // Classic 3-burst staggered handclap + decaying room tail
             let burst_env: f64 = if v.age < 441 {
                 1.0 - (v.age.to_f64() / 441.0)
             } else if v.age < 882 {
@@ -322,7 +314,6 @@ priv fn voice_tick(mut v: Voice, mut rng: Rng) -> f64 {
             std.f64.tanh(bp * burst_env * 2.1)
         },
         .ClosedHat | .OpenHat => {
-            // 6-oscillator 808 metallic square bank + crisp highpass
             let metal = 0.0
             for k in 0..6u64 {
                 let f = HAT_RATIOS[k] * v.base_freq
@@ -409,7 +400,6 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out_lr: [f32]) {
                 sum_r = sum_r + s * m.voices[vi].gain_r
             }
         }
-        // Master bus warm soft-clipper
         let out_l = std.f64.tanh(sum_l * 0.85) * 0.96
         let out_r = std.f64.tanh(sum_r * 0.85) * 0.96
         out_lr[fi * 2] = out_l.to_f32()
@@ -420,7 +410,6 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out_lr: [f32]) {
         pk_l = if al > pk_l { al } else { pk_l * 0.9994 }
         pk_r = if ar > pk_r { ar } else { pk_r * 0.9994 }
 
-        // Downsample 8:1 into 64-point oscilloscope ring
         if (fi & 7) == 0 {
             let mono = ((out_l + out_r) * 0.5).to_f32()
             m.scope[m.scope_pos % SCOPE_SAMPLES] = mono

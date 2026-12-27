@@ -1,0 +1,16 @@
+namespace bounce
+
+test "offline flac bounce produces valid lossless stereo stream" {
+    let starter = pattern.Project.starter()
+    let bytes = to_flac(starter.banks[0], 1, 9001)?
+    assert bytes.len() > 1000
+
+    let info = flac.probe(bytes.view_of())?
+    assert info.format.sample_rate == pattern.SAMPLE_RATE
+    assert info.format.channels == 2
+    assert info.format.bits_per_sample == 16
+    assert info.samples_per_channel > pattern.SAMPLE_RATE.to_u64()
+
+    let decoded = flac.decode(bytes.view_of(), 8_000_000)?
+    assert decoded.pcm_le.len() == info.samples_per_channel * 4
+}

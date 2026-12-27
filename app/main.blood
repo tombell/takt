@@ -2,13 +2,6 @@ namespace takt
 
 priv const VERSION: str = "0.1.0"
 
-/// Background disk I/O requests so TOML saves and lossless FLAC bounces never block the TUI or audio.
-pub enum IoJob {
-    SaveToml { path: str, project: Project },
-    BounceFlac { path: str, pattern: Pattern, bars: u64 },
-    Stop,
-}
-
 priv fn default_flac_path(toml_path: str, bank: u8) -> str {
     let stem = if toml_path.ends_with(".toml") && toml_path.len() > 5 {
         let n = toml_path.len() - 5
@@ -17,64 +10,13 @@ priv fn default_flac_path(toml_path: str, bank: u8) -> str {
     } else {
         toml_path.clone()
     }
-    let bn = bank_name(bank)
+    let bn = pattern.bank_name(bank)
     "${stem}-bank-${bn}.flac"
-}
-
-priv fn run_io_worker(
-    io_ch: std.sync.Channel<IoJob>,
-    move ui_sink: std.sync.Sink<UiMsg>,
-    move notice_shared: std.sync.Shared<std.sync.Mutex<Option<str>>>,
-    waker: terminal.Waker,
-) needs { std.sys.Fs, terminal.TermWakeSys } {
-    while true {
-        let job = try {
-            io_ch.recv()?
-        } catch {
-            std.sync.ChannelClosed { .. } => break
-        }
-        match move job {
-            .Stop => break,
-            .SaveToml { path, project } => {
-                let msg = try {
-                    let text = encode_project_toml(project)?
-                    std.sys.write_text(path, text)?
-                    "Saved $path"
-                } catch {
-                    CodecError { msg: m } => "Save failed: $m",
-                    std.sys.IoError { path: p, .. } => "Save failed: could not write $p",
-                }
-                std.sync.Shared.with_mutex(notice_shared) { mut slot =>
-                    slot = .Some(msg)
-                }
-                let _ = ui_sink.try_send(UiMsg.AudioTick)
-                let _ = waker.wake()
-            },
-            .BounceFlac { path, pattern, bars } => {
-                let msg = try {
-                    let bytes = bounce_pattern_flac(pattern, bars, 0x7a47_f1ac_0001)?
-                    let kb = (bytes.len() + 512) / 1024
-                    std.sys.Fs.write(path, bytes)?
-                    "Bounced $path (${bars} bars, ${kb} KB FLAC)"
-                } catch {
-                    BounceError { msg: m } => "Bounce failed: $m",
-                    std.sys.IoError { path: p, .. } => "Bounce failed: could not write $p",
-                }
-                std.sync.Shared.with_mutex(notice_shared) { mut slot =>
-                    slot = .Some(msg)
-                }
-                let _ = ui_sink.try_send(UiMsg.AudioTick)
-                let _ = waker.wake()
-            },
-        }
-    }
-    std.sync.Sink.release(move ui_sink)
-    std.sync.Shared.release_mutex(move notice_shared)
 }
 
 priv fn flush_state_effects(
     mut state: AppState,
-    audio_sink: std.sync.Sink<AudioCmd>,
+    audio_sink: std.sync.Sink<sequencer.AudioCmd>,
     io_sink: std.sync.Sink<IoJob>,
 ) {
     let n = state.pending_cmds.len()
@@ -109,13 +51,13 @@ priv fn sync_telemetry(
     mut state: AppState,
     transport_atom: std.sync.Shared<std.sync.Atomic<u64>>,
     meter_atom: std.sync.Shared<std.sync.Atomic<u64>>,
-    scope_shared: std.sync.Shared<std.sync.Mutex<ScopeSnapshot>>,
+    scope_shared: std.sync.Shared<std.sync.Mutex<sequencer.ScopeSnapshot>>,
     audio_ready: std.sync.Shared<std.sync.Atomic<u64>>,
     notice_shared: std.sync.Shared<std.sync.Mutex<Option<str>>>,
 ) {
-    let (_, step) = unpack_transport(atomic_load(transport_atom))
+    let (_, step) = sequencer.unpack_transport(atomic_load(transport_atom))
     state.display_step = step
-    let (pl, pr) = unpack_meters(atomic_load(meter_atom))
+    let (pl, pr) = sequencer.unpack_meters(atomic_load(meter_atom))
     state.peak_l = pl
     state.peak_r = pr
     state.audio_status = atomic_load(audio_ready)
@@ -131,11 +73,11 @@ priv fn sync_telemetry(
     }
 }
 
-priv fn run_interactive(move project: Project, file_path: str) -> u8
+priv fn run_interactive(move project: pattern.Project, file_path: str) -> u8
     needs {
         std.sys.Env,
         std.sys.Fs,
-        AudioOut,
+        sequencer.AudioOut,
         std.tasks.Tasks,
         terminal.HostSys,
         terminal.TermWakeCtlSys,
@@ -149,7 +91,7 @@ priv fn run_interactive(move project: Project, file_path: str) -> u8
     let waker_audio = wch.waker()
     let waker_io = wch.waker()
 
-    let cmd_ch = std.sync.Channel.new<AudioCmd>(64)
+    let cmd_ch = std.sync.Channel.new<sequencer.AudioCmd>(64)
     let cmd_sink = cmd_ch.sink()
     let io_ch = std.sync.Channel.new<IoJob>(16)
     let io_sink = io_ch.sink()
@@ -158,7 +100,7 @@ priv fn run_interactive(move project: Project, file_path: str) -> u8
 
     let transport_atom = std.sync.Shared.new_atomic<u64>(0)
     let meter_atom = std.sync.Shared.new_atomic<u64>(0)
-    let scope_shared = std.sync.Shared.new_mutex<ScopeSnapshot>(ScopeSnapshot {})
+    let scope_shared = std.sync.Shared.new_mutex<sequencer.ScopeSnapshot>(sequencer.ScopeSnapshot {})
     let audio_ready = std.sync.Shared.new_atomic<u64>(0)
     let notice_shared = std.sync.Shared.new_mutex<Option<str>>(.None)
 
@@ -214,7 +156,7 @@ priv fn run_interactive(move project: Project, file_path: str) -> u8
             },
         )
 
-        let _ = cmd_sink.send(AudioCmd.Stop)
+        let _ = cmd_sink.send(sequencer.AudioCmd.Stop)
         let _ = io_sink.send(IoJob.Stop)
         std.sync.Sink.release(move cmd_sink)
         std.sync.Sink.release(move io_sink)
@@ -262,21 +204,21 @@ priv fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-priv fn load_or_starter(path: str, must_exist: bool) -> Project needs { std.sys.Fs } fails { CodecError } {
+priv fn load_or_starter(path: str, must_exist: bool) -> pattern.Project needs { std.sys.Fs } fails { codec.Error } {
     let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
     if !exists {
         if must_exist {
-            fail CodecError { msg: "file not found: $path" }
+            fail codec.Error { msg: "file not found: $path" }
         }
-        return Project.starter()
+        return pattern.Project.starter()
     }
     let text = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.sys.IoError { path: p, .. } => fail CodecError { msg: "could not read $p" },
-        std.Malformed { .. } => fail CodecError { msg: "invalid UTF-8 in $path" },
+        std.sys.IoError { path: p, .. } => fail codec.Error { msg: "could not read $p" },
+        std.Malformed { .. } => fail codec.Error { msg: "invalid UTF-8 in $path" },
     }
-    decode_project_toml(text)?
+    codec.decode(text)?
 }
 
 priv fn run_render_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -293,7 +235,7 @@ priv fn run_render_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
             out_path = args[i + 1].clone()
             i += 2
         } else if a == "--bank" && i + 1 < args.len() {
-            match bank_from_name(args[i + 1]) {
+            match pattern.bank_from_name(args[i + 1]) {
                 .Some(b) => { bank_override = .Some(b) },
                 .None => {
                     std.sys.Stdio.eprintln("takt: invalid bank '${args[i + 1]}' (expected A, B, C, or D)")
@@ -336,12 +278,12 @@ priv fn run_render_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
         .Some(p) => try {
             load_or_starter(p, true)?
         } catch {
-            CodecError { msg } => {
+            codec.Error { msg } => {
                 std.sys.Stdio.eprintln("takt: $msg")
                 return 1u8
             },
         },
-        .None => Project.starter(),
+        .None => pattern.Project.starter(),
     }
 
     let bank_idx = match bank_override {
@@ -351,9 +293,9 @@ priv fn run_render_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     let bi = bank_idx.to_u64()
     let bpm = proj.banks[bi].bpm
     let bytes = try {
-        bounce_pattern_flac(proj.banks[bi], bars, seed)?
+        bounce.to_flac(proj.banks[bi], bars, seed)?
     } catch {
-        BounceError { msg } => {
+        bounce.Error { msg } => {
             std.sys.Stdio.eprintln("takt: $msg")
             return 1u8
         },
@@ -367,7 +309,7 @@ priv fn run_render_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
             return 1u8
         },
     }
-    let bn = bank_name(bank_idx)
+    let bn = pattern.bank_name(bank_idx)
     let _ = write_stdout("rendered bank $bn ($bars bars, ${bpm} BPM) -> $out_path (${byte_len} bytes)\n")
     0u8
 }
@@ -379,7 +321,7 @@ priv fn run_snapshot_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         } catch {
             std.Malformed { .. } | std.Overflow { .. } => 96u64,
         }
-        clamp_u16(v.to_u16(), 40, 200)
+        pattern.clamp_u16(v.to_u16(), 40, 200)
     } else {
         96u16
     }
@@ -389,21 +331,21 @@ priv fn run_snapshot_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         } catch {
             std.Malformed { .. } | std.Overflow { .. } => 24u64,
         }
-        clamp_u16(v.to_u16(), 16, 60)
+        pattern.clamp_u16(v.to_u16(), 16, 60)
     } else {
         24u16
     }
-    let s = AppState.new(Project.starter(), "takt.toml")
+    let s = AppState.new(pattern.Project.starter(), "takt.toml")
     s.playing = true
     s.display_step = 4
     s.peak_l = 680
     s.peak_r = 590
     s.audio_status = 1
-    let eng = SequencerEngine.new(s.active_pattern(), 42)
+    let eng = sequencer.Engine.new(s.active_pattern(), 42)
     eng.set_playing(true)
     let buf: [f32; 512] = [0.0; 512]
     eng.render_block(mut buf)
-    s.scope = ScopeSnapshot { samples: eng.mixer.scope, pos: eng.mixer.scope_pos }
+    s.scope = sequencer.ScopeSnapshot { samples: eng.mixer.scope, pos: eng.mixer.scope_pos }
 
     let app = tui.TestApp.new<UiMsg>(cols, rows)
     let _ = app.draw { mut v => draw_app(s, mut v) }
@@ -415,8 +357,8 @@ priv fn run_snapshot_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
-        AudioMacos,
-        AudioOut.Live,
+        coreaudio.Macos,
+        coreaudio.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
         terminal.HostSys,
         terminal.TermWakeCtlSys,
@@ -441,17 +383,16 @@ pub fn main() -> u8 {
             if cmd == "--snapshot" {
                 return run_snapshot_cli(args)
             }
-            // Positional path: open or create project TOML in interactive TUI.
             let proj = try {
                 load_or_starter(cmd, false)?
             } catch {
-                CodecError { msg } => {
+                codec.Error { msg } => {
                     std.sys.Stdio.eprintln("takt: $msg")
                     return 1u8
                 },
             }
             return run_interactive(move proj, cmd)
         }
-        run_interactive(Project.starter(), "takt.toml")
+        run_interactive(pattern.Project.starter(), "takt.toml")
     }
 }

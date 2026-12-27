@@ -1,0 +1,62 @@
+namespace pattern
+
+test "euclidean tresillo and cinquillo patterns" {
+    let m38 = euclidean_mask(3, 8, 0)
+    assert m38[0] && !m38[1] && !m38[2] && m38[3] && !m38[4] && !m38[5] && m38[6] && !m38[7]
+
+    let m38r = euclidean_mask(3, 8, 1)
+    assert !m38r[0] && m38r[1] && !m38r[2] && !m38r[3] && m38r[4] && !m38r[5] && !m38r[6] && m38r[7]
+
+    let m516 = euclidean_mask(5, 16, 0)
+    let hits: u64 = 0
+    for i in 0..16u64 {
+        if m516[i] { hits += 1 }
+    }
+    assert hits == 5
+}
+
+test "polyrhythmic track active step wraps per track length" {
+    let t7 = Track { kind: .Rim, length: 7 }
+    assert t7.active_step_for(0) == 0
+    assert t7.active_step_for(6) == 6
+    assert t7.active_step_for(7) == 0
+    assert t7.active_step_for(15) == 1
+
+    let t12 = Track { kind: .Clap, length: 12 }
+    assert t12.active_step_for(12) == 0
+    assert t12.active_step_for(15) == 3
+}
+
+test "solo and mute audibility semantics" {
+    let p = Pattern.empty(120, 50)
+    assert p.track_audible(0)
+    assert p.track_audible(1)
+
+    p.tracks[0].muted = true
+    assert !p.track_audible(0)
+    assert p.track_audible(1)
+
+    p.tracks[1].solo = true
+    assert !p.track_audible(0)
+    assert p.track_audible(1)
+    assert !p.track_audible(2)
+
+    p.tracks[1].muted = true
+    assert !p.track_audible(1)
+}
+
+test "step velocity cycling and p-lock clearing" {
+    let s = Step.off()
+    assert !s.has_plock()
+    let s1 = s.cycle_velocity()
+    assert s1.active && s1.velocity == 100
+    let s2 = s1.cycle_velocity()
+    assert s2.velocity == 127
+    let s3 = s2.cycle_velocity()
+    assert s3.velocity == 56
+
+    let locked = Step { active: true, velocity: 100, pitch: 7, decay: -15, probability: 60, ratchet: 3 }
+    assert locked.has_plock()
+    let cleared = locked.clear_plocks()
+    assert cleared.active && cleared.velocity == 100 && !cleared.has_plock()
+}

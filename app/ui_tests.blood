@@ -1,14 +1,13 @@
 namespace takt
 
 test "tui layout passes full frame and focus audit at 80x24 and 116x32" {
-    let s = AppState.new(Project.starter(), "groove.toml")
+    let s = AppState.new(pattern.Project.starter(), "groove.toml")
     s.playing = true
     s.display_step = 4
     s.peak_l = 620
     s.peak_r = 540
     s.audio_status = 1
 
-    // 80x24 standard terminal
     let app80 = tui.TestApp.new<UiMsg>(80, 24)
     let bytes80 = app80.draw { mut v => draw_app(s, mut v) }
     assert bytes80 > 0
@@ -21,7 +20,6 @@ test "tui layout passes full frame and focus audit at 80x24 and 116x32" {
     assert app80.contains("BD")
     assert app80.contains("BS")
 
-    // 116x32 wide terminal
     let app116 = tui.TestApp.new<UiMsg>(116, 32)
     let bytes116 = app116.draw { mut v => draw_app(s, mut v) }
     assert bytes116 > 0
@@ -32,7 +30,7 @@ test "tui layout passes full frame and focus audit at 80x24 and 116x32" {
 }
 
 test "tui help overlay passes layout audit and closes on escape" {
-    let s = AppState.new(Project.starter(), "takt.toml")
+    let s = AppState.new(pattern.Project.starter(), "takt.toml")
     let act1 = handle_key_event(mut s, terminal.Event.Key { code: '?', mods: 0, kind: terminal.KEY_PRESS })
     assert act1 == tui.Action.Redraw
     assert s.show_help
@@ -49,31 +47,26 @@ test "tui help overlay passes layout audit and closes on escape" {
 }
 
 test "keyboard controls edit steps polyrhythms p-locks banks and transport" {
-    let s = AppState.new(Project.starter(), "takt.toml")
-    // Move right to step 1 on Kick and toggle it on
+    let s = AppState.new(pattern.Project.starter(), "takt.toml")
     let _ = handle_key_event(mut s, terminal.Event.Key { code: 'l', mods: 0, kind: terminal.KEY_PRESS })
     assert s.cursor_step == 1
     assert !s.active_pattern().tracks[0].steps[1].active
     let _ = handle_key_event(mut s, terminal.Event.Key { code: 'x', mods: 0, kind: terminal.KEY_PRESS })
     assert s.active_pattern().tracks[0].steps[1].active
 
-    // Apply pitch p-lock (+1) and ratchet (2x)
-    assert s.param_focus == ParamFocus.StepPitch
+    assert s.param_focus == pattern.ParamFocus.StepPitch
     let _ = handle_key_event(mut s, terminal.Event.Key { code: '+', mods: 0, kind: terminal.KEY_PRESS })
     assert s.active_pattern().tracks[0].steps[1].pitch == 1
     let _ = handle_key_event(mut s, terminal.Event.Key { code: 'r', mods: 0, kind: terminal.KEY_PRESS })
     assert s.active_pattern().tracks[0].steps[1].ratchet == 2
 
-    // Adjust track length for polyrhythm (< shrinks from 16 to 15)
     let _ = handle_key_event(mut s, terminal.Event.Key { code: '<', mods: 0, kind: terminal.KEY_PRESS })
     assert s.active_pattern().tracks[0].length == 15
 
-    // Switch to Bank C (Polyrhythm bank) and verify 7-step Rim track
     let _ = handle_key_event(mut s, terminal.Event.Key { code: 'C', mods: 0, kind: terminal.KEY_PRESS })
     assert s.project.active_bank == 2
     assert s.active_pattern().tracks[6].length == 7
 
-    // Toggle playback emits SetPlaying command
     s.pending_cmds.clear()
     let _ = handle_key_event(mut s, terminal.Event.Key { code: ' ', mods: 0, kind: terminal.KEY_PRESS })
     assert s.playing
@@ -81,11 +74,10 @@ test "keyboard controls edit steps polyrhythms p-locks banks and transport" {
 }
 
 test "mouse click on step pad toggles step via tui hit testing" {
-    let s = AppState.new(Project.starter(), "takt.toml")
+    let s = AppState.new(pattern.Project.starter(), "takt.toml")
     let app = tui.TestApp.new<UiMsg>(90, 26)
     let _ = app.draw { mut v => draw_app(s, mut v) }
 
-    // Find pad p_1 inside trk_0 and click its center
     let pad_id = tui.Id.root().child("root").child("trk_0").child("p_1")
     let .Some(rect) = app.rt.node_rect(pad_id) else {
         assert false
